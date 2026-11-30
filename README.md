@@ -4,10 +4,17 @@
 
 ## 当前交付
 
-本仓库包含可供 UXP Developer Tool 加载的面板入口、宿主连接检查和首版开发文档。面板当前提供“检查当前文档和选区”，用来验证开发环境。建组与导出属于下一阶段的实现目标。
+下载 [局部去除素材 0.1.0 安装包](releases/v0.1.0/photoshop-removal-prep-0.1.0.ccx)，双击后按 Creative Cloud 提示安装。使用入口为 Photoshop 的“增效工具 → 局部去除素材”。[安装与使用指南](docs/usage.md)
+
+1. 在 Photoshop 选好整组目标，点击“建立一组”。首次为当前文档选择素材目录，面板将选区保存为 `AI_MASKn`，并在画布上给出建议矩形。
+2. 用“选择 → 变换选区”调整取景，或重画无羽化的矩形，再点击“校验取景框”查看实际像素尺寸。
+3. 点击“按当前矩形导出”生成同尺寸的 `source_n.png` 和 `reference_n.png`。两张图均为 8 位 sRGB，参考图按已保存的目标叠加 35% 纯红色。Photoshop 会保留显示干净画面的裁剪副本，可通过“图像 → 图像大小”查看尺寸。
+4. 导出成功后，切回原文档即可建立下一组。若遇到同名文件或目录写入失败，可点“更换素材目录”，沿用当前组号、通道和矩形重试。若要结束此次调整，点击“结束本次调整”可载回该组的目标选区并保留通道。
 
 | 要查的内容 | 入口 |
 | --- | --- |
+| 用 CCX 安装插件，并从目标选区导出素材 | [安装与使用指南](docs/usage.md) |
+| 从源码生成独立安装包并验收 | [打包指南](docs/packaging.md) |
 | 为什么在这里结束自动化，为什么保留原尺寸 | [架构决策记录](docs/adr/0001-preparation-workflow.md) |
 | 面板、Photoshop 选区、通道与文件如何协作 | [设计文档](docs/design.md) |
 | 首版功能、边界行为和实机验收样例 | [规格文档](docs/specification.md) |
@@ -22,4 +29,4 @@
 2. 在开发工具中选 **Add Plugin**，选取仓库里的 [plugin/manifest.json](plugin/manifest.json)。确认已连接 Photoshop，点击 **Load**。修改面板后使用 **Reload** 或 **Watch**。[Adobe 加载与调试说明](https://developer.adobe.com/uxp/guides/how-to/udt-deep-dive/plugin-workflows)
 3. 在 Photoshop 的“增效工具 / Plugins”菜单中打开“局部去除素材”。打开照片，用任意选择工具建立像素选区，点“检查当前文档和选区”。对照文档标题、画布尺寸和选区外接矩形尺寸；取消选区后再点一次，应显示“当前没有活动选区”。
 
-建项机器为 Apple Silicon Mac，已检测到 Photoshop 27.8.0、Node.js 25.9.0 和 npm 11.12.1。摄影师已确认 UXP Developer Tool 连接到 Photoshop，插件状态为 **Loaded**（UXP 9.3.0）。本地检查使用模拟宿主；面板读数和规格中的图像验收待实机执行。
+建项机器为 Apple Silicon Mac，使用 Photoshop 27.8.0（UXP 9.3.0）、Node.js 25.9.0 和 npm 11.12.1。本地检查使用模拟宿主，实机结果见实施计划。[验收记录](docs/development-plan.md)

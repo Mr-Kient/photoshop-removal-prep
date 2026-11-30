@@ -1,0 +1,29 @@
+const { app, constants, core } = require("photoshop");
+
+async function createCheckDocuments() {
+  const rgb8 = await app.createDocument({
+    name: "E0 · sRGB 8 位",
+    width: 4000,
+    height: 3000,
+    depth: 8,
+    profile: "sRGB IEC61966-2.1"
+  });
+  await rgb8.createPixelLayer({ name: "测试编辑层" });
+
+  const rgb16 = await app.createDocument({
+    name: "E0 · Adobe RGB 16 位",
+    width: 4200,
+    height: 3200,
+    depth: 16,
+    profile: "Adobe RGB (1998)"
+  });
+  await rgb16.createPixelLayer({ name: "测试编辑层" });
+
+  app.activeDocument = rgb8;
+  await rgb8.selection.selectRectangle(
+    { left: 1000, top: 900, right: 1800, bottom: 1500 },
+    constants.SelectionType.REPLACE
+  );
+}
+
+await core.executeAsModal(createCheckDocuments, { commandName: "创建选区读数测试文档" });

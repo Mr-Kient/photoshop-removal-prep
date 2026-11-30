@@ -4,18 +4,26 @@
   "name": "局部去除素材",
   "version": "0.1.0",
   "main": "index.html",
+  "icons": [
+    { "width": 48, "height": 48, "path": "icons/plugin.png", "scale": [1, 2] }
+  ],
   "host": {
     "app": "PS",
     "minVersion": "25.0.0",
     "data": { "apiVersion": 2 }
   },
+  "requiredPermissions": { "localFileSystem": "request" },
   "entrypoints": [
     {
       "type": "panel",
       "id": "removalPrep",
+      "icons": [
+        { "width": 23, "height": 23, "path": "icons/panel.png", "scale": [1, 2] }
+      ],
       "label": { "default": "局部去除素材" },
-      "minimumSize": { "width": 240, "height": 160 },
-      "preferredDockedSize": { "width": 300, "height": 210 }
+      "minimumSize": { "width": 240, "height": 300 },
+      "preferredDockedSize": { "width": 300, "height": 340 },
+      "preferredFloatingSize": { "width": 300, "height": 340 }
     }
   ]
 }
