@@ -1,0 +1,21 @@
+{
+  "manifestVersion": 5,
+  "id": "com.kient.photoshop.removalprep",
+  "name": "局部去除素材",
+  "version": "0.1.0",
+  "main": "index.html",
+  "host": {
+    "app": "PS",
+    "minVersion": "25.0.0",
+    "data": { "apiVersion": 2 }
+  },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "removalPrep",
+      "label": { "default": "局部去除素材" },
+      "minimumSize": { "width": 240, "height": 160 },
+      "preferredDockedSize": { "width": 300, "height": 210 }
+    }
+  ]
+}
