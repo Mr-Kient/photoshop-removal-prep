@@ -1,5 +1,12 @@
 # 变更日志
 
+## 0.2.0 候选版 · 2026-12-02
+
+- 面板新增提示词库，首条内置预设针对红色标记区域。点击摘要可复制完整英文提示词，在无文档时也可使用。
+- 验证复制并返回后，可沿用当前组、目标通道、调整后的取景框和目录，导出 8 位 sRGB 的干净原图（Image 1）与红色标记参考图（Image 2）。
+- Adobe 安装器验收、安装文件核对、模拟检查及摄影样片实机回归已通过。安装目录中的面板回调经实机脚本写入系统剪贴板，外部粘贴与规格逐字符一致。安装版面板的原生点击复制联测待补。[P1–P6 验收记录](docs/prompt-library/development-plan.md#020-候选版验收记录)
+- 候选包 SHA-256 为 `b2b9d7243315eae9502aa9a36d9bb184d9682fd1c8768126350599ed48e84744`。[候选安装包](releases/v0.2.0/photoshop-removal-prep-0.2.0.ccx) · [使用指南](docs/usage.md#复制并使用提示词)
+
 ## 0.1.0 · 2026-12-01
 
 首个可独立安装的 Photoshop 版本。双击 CCX 可通过 Creative Cloud 安装。[安装包](releases/v0.1.0/photoshop-removal-prep-0.1.0.ccx) · [使用指南](docs/usage.md) · [打包指南](docs/packaging.md)

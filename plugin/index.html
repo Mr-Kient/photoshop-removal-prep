@@ -4,23 +4,79 @@
   <meta charset="utf-8">
   <title>局部去除素材</title>
   <style>
-    body { padding: 12px; }
+    html, body { height: 100%; margin: 0; }
+    body { display: flex; flex-direction: column; overflow: hidden; }
+    .panel-view { display: flex; flex-direction: column; flex: 1 1 0px; min-height: 0; }
+    #prompt-library-view { display: none; }
+    .content { flex: 1 1 0px; min-height: 0; padding: 12px; overflow-y: auto; }
     .actions { display: flex; flex-direction: column; align-items: flex-start; }
     sp-button { margin-bottom: 6px; }
-    #status, #feedback { display: block; margin-top: 8px; white-space: pre-wrap; }
+    sp-body { display: block; margin-bottom: 8px; white-space: pre-wrap; }
+    #repair-preview { display: none; }
+    .footer {
+      display: flex;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+      align-items: center;
+      padding: 6px 12px;
+    }
+    .footer sp-button { margin: 3px 8px 3px 0; }
+    #prompt-library-title { display: block; flex-shrink: 0; margin: 12px 12px 0; }
+    #prompt-library-help, #prompt-feedback { flex-shrink: 0; margin: 6px 12px 0; }
+    .prompt-entry {
+      display: block;
+      box-sizing: border-box;
+      width: 100%;
+      margin: 0 0 8px;
+      padding: 8px 10px;
+      border: 1px solid #808080;
+      border-radius: 4px;
+      color: var(--uxp-host-text-color);
+      font-size: 14px;
+      text-align: left;
+      white-space: pre-wrap;
+      overflow-wrap: break-word;
+    }
+    .prompt-entry:hover, .prompt-entry:focus { background-color: rgba(128, 128, 128, 0.2); }
+    .prompt-entry[aria-disabled="true"] { opacity: 0.5; }
   </style>
 </head>
 <body>
-  <div class="actions">
-    <sp-button id="create-group" variant="cta">建立一组</sp-button>
-    <sp-button id="check-frame" disabled>校验取景框</sp-button>
-    <sp-button id="export-group" variant="cta" disabled>按当前矩形导出</sp-button>
-    <sp-button id="change-folder" variant="secondary" disabled>更换素材目录</sp-button>
-    <sp-button id="cancel-adjustment" variant="secondary" disabled>结束本次调整</sp-button>
-    <sp-button id="inspect" variant="secondary">检查当前文档和选区</sp-button>
+  <div id="main-view" class="panel-view">
+    <div class="content">
+      <div class="actions">
+        <sp-button id="create-group" variant="cta">建立一组</sp-button>
+        <sp-button id="check-frame" disabled>校验取景框</sp-button>
+        <sp-button id="export-group" variant="cta" disabled>按当前矩形导出</sp-button>
+      </div>
+      <sp-body id="feedback" aria-live="polite"></sp-body>
+      <sp-body id="status">打开照片、建立选区，然后点击检查。</sp-body>
+      <div class="actions">
+        <sp-button id="expand-frame" variant="secondary" disabled>扩展至完整目标</sp-button>
+        <sp-button id="preview-rectangle" variant="secondary" disabled>按外接矩形取景</sp-button>
+      </div>
+      <div id="repair-preview" class="actions">
+        <sp-body id="preview-bounds" aria-live="polite"></sp-body>
+        <sp-button id="apply-rectangle" disabled>应用外接矩形</sp-button>
+        <sp-button id="cancel-repair" variant="secondary" disabled>取消修正</sp-button>
+      </div>
+    </div>
+    <div class="footer">
+      <sp-button id="change-folder" variant="secondary" disabled>更换素材目录</sp-button>
+      <sp-button id="cancel-adjustment" variant="secondary" disabled>结束本次调整</sp-button>
+      <sp-button id="inspect" variant="secondary">检查当前文档和选区</sp-button>
+      <sp-button id="open-prompt-library" variant="secondary">提示词库</sp-button>
+    </div>
   </div>
-  <sp-body id="status">打开照片、建立选区，然后点击检查。</sp-body>
-  <sp-body id="feedback" aria-live="polite"></sp-body>
+  <div id="prompt-library-view" class="panel-view">
+    <sp-heading id="prompt-library-title" size="S">提示词库</sp-heading>
+    <sp-body id="prompt-library-help">点击条目即可复制完整提示词</sp-body>
+    <div id="prompt-list" class="content"></div>
+    <sp-body id="prompt-feedback" aria-live="polite"></sp-body>
+    <div class="footer">
+      <sp-button id="close-prompt-library" variant="secondary">返回</sp-button>
+    </div>
+  </div>
   <script src="panel.js"></script>
 </body>
 </html>

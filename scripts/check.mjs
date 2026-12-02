@@ -1,22 +1,37 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
+import promptPresets from "../plugin/prompt-presets.js";
 
 const plugin = new URL("../plugin/", import.meta.url);
 const manifest = JSON.parse(await readFile(new URL("manifest.json", plugin), "utf8"));
+const packageInfo = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 assert.equal(manifest.host.app, "PS");
 assert.equal(manifest.manifestVersion, 5);
+assert.equal(manifest.version, packageInfo.version);
 assert.equal(manifest.requiredPermissions.localFileSystem, "request");
+assert.equal(manifest.requiredPermissions.clipboard, "readAndWrite");
 const html = await readFile(new URL(manifest.main, plugin), "utf8");
+assert.match(html, /<sp-body id="prompt-feedback" aria-live="polite">/);
 const script = html.match(/<script src="([^"]+)"><\/script>/)?.[1];
 assert.ok(script, "面板 HTML 需要本地脚本入口");
 const source = await readFile(new URL(script, plugin), "utf8");
+const promptSpec = await readFile(new URL("../docs/prompt-library/specification.md", import.meta.url), "utf8");
+const expectedPromptBody = promptSpec.match(/```text\r?\n([\s\S]*?)\r?\n```/)?.[1].replace(/\r\n/g, "\n");
+assert.ok(expectedPromptBody, "规格中需要有用于比对的英文正文");
+assert.deepEqual(promptPresets, [{
+  id: "red-region-inpainting",
+  summary: "按红色标记移除人物、物体及其阴影和倒影",
+  body: expectedPromptBody
+}]);
 
 // 模拟面板接线及宿主调用顺序。Photoshop 的通道灰度与 PNG 像素另行实机比较。
 const app = { documents: [] };
 let modal = false;
 let nextChannelId = 1;
 let folderPicks = 0;
+let historySuspensions = 0;
+let channelLoads = 0;
 function materialFolder(name, entries = []) {
   const folder = {
     name, entries,
@@ -70,6 +85,8 @@ function sample(id, title, width, height) {
     },
     async load(channel) {
       assert.equal(modal, true);
+      channelLoads++;
+      if (doc.failLoad) throw new Error("宿主无法载入通道");
       this.bounds = channel.bounds;
       this.solid = channel.solid;
     },
@@ -91,6 +108,8 @@ const core = {
     let autoClose;
     const hostControl = {
       async suspendHistory({ documentID }) {
+        assert.equal(rollback, undefined, "文档历史不能嵌套暂停");
+        historySuspensions++;
         const doc = app.documents.find(item => item.id === documentID);
         const { bounds, solid } = doc.selection;
         const channels = doc.channels.slice();
@@ -125,8 +144,12 @@ const core = {
 };
 
 let onDocumentEvent;
+let subscribedEvents;
 const action = {
-  addNotificationListener(_events, handler) { onDocumentEvent = handler; },
+  addNotificationListener(events, handler) {
+    subscribedEvents = events;
+    onDocumentEvent = handler;
+  },
   async batchPlay([command]) {
     if (command._obj === "fill") {
       assert.equal(modal, true);
@@ -157,52 +180,190 @@ const action = {
   }
 };
 
-const buttons = {};
-let showPanel;
-const elements = { status: {}, feedback: {} };
-for (const id of ["inspect", "create-group", "check-frame", "export-group", "change-folder", "cancel-adjustment"]) {
-  elements[id] = { addEventListener(type, handler) { assert.equal(type, "click"); buttons[id] = handler; } };
-}
-const uxp = {
-  entrypoints: { setup({ panels }) {
-    assert.deepEqual(Object.keys(panels), manifest.entrypoints.map(entry => entry.id));
-    showPanel = panels.removalPrep.show;
-    assert.equal(typeof showPanel, "function", "UXP 面板必须注册显示回调");
-  } },
-  storage: { localFileSystem: {
-    async getFolder() {
-      assert.equal(modal, false);
-      folderPicks++;
-      assert.ok(folderChoices.length, "没有待选素材目录");
-      return folderChoices.shift();
+const timers = new Map();
+let nextTimer = 0;
+function loadPanel(presets, navigator = {}) {
+  const buttons = {};
+  let showPanel;
+  const rows = [];
+  const elements = {
+    status: {}, feedback: {}, "repair-preview": { style: {} }, "preview-bounds": {},
+    "main-view": { style: {} }, "prompt-library-view": { style: {} },
+    "prompt-feedback": {},
+    "prompt-list": { appendChild(row) { rows.push(row); } }
+  };
+  for (const id of [
+    "inspect", "create-group", "check-frame", "export-group", "change-folder", "cancel-adjustment",
+    "expand-frame", "preview-rectangle", "apply-rectangle", "cancel-repair",
+    "open-prompt-library", "close-prompt-library"
+  ]) {
+    elements[id] = { addEventListener(type, handler) { assert.equal(type, "click"); buttons[id] = handler; } };
+  }
+  const uxp = {
+    entrypoints: { setup({ panels }) {
+      assert.deepEqual(Object.keys(panels), manifest.entrypoints.map(entry => entry.id));
+      showPanel = panels.removalPrep.show;
+      assert.equal(typeof showPanel, "function", "UXP 面板必须注册显示回调");
+    } },
+    storage: { localFileSystem: {
+      async getFolder() {
+        assert.equal(modal, false);
+        folderPicks++;
+        assert.ok(folderChoices.length, "没有待选素材目录");
+        return folderChoices.shift();
+      },
+      createSessionToken(file) { return file; }
+    } }
+  };
+  runInNewContext(source, {
+    navigator,
+    setTimeout(callback) {
+      timers.set(++nextTimer, callback);
+      return nextTimer;
     },
-    createSessionToken(file) { return file; }
-  } }
-};
-runInNewContext(source, {
-  require(name) {
-    if (name === "uxp") return uxp;
-    assert.equal(name, "photoshop");
-    return { app, core, action, constants: {
-      SelectionType: { REPLACE: "replace" },
-      BlendMode: { NORMAL: "normal" },
-      Intent: { RELATIVECOLORIMETRIC: "relativeColorimetric" },
-      BitsPerChannelType: { EIGHT: 8 }
-    } };
-  },
-  document: { getElementById(id) {
-    assert.ok(html.includes(`id="${id}"`) && elements[id], `面板缺少元素 ${id}`);
-    return elements[id];
-  } }
-});
+    clearTimeout(id) { timers.delete(id); },
+    require(name) {
+      if (name === "./prompt-presets.js") return presets;
+      if (name === "uxp") return uxp;
+      assert.equal(name, "photoshop");
+      return { app, core, action, constants: {
+        SelectionType: { REPLACE: "replace" },
+        BlendMode: { NORMAL: "normal" },
+        Intent: { RELATIVECOLORIMETRIC: "relativeColorimetric" },
+        BitsPerChannelType: { EIGHT: 8 }
+      } };
+    },
+    document: {
+      getElementById(id) {
+        assert.ok(html.includes(`id="${id}"`) && elements[id], `面板缺少元素 ${id}`);
+        return elements[id];
+      },
+      createElement(tag) {
+        assert.equal(tag, "div");
+        const handlers = {};
+        return {
+          setAttribute(name, value) { this[name] = value; },
+          addEventListener(type, handler) { handlers[type] = handler; },
+          click() { return handlers.click(); },
+          keydown(key, repeat = false) {
+            let prevented = false;
+            const result = handlers.keydown({ key, repeat, preventDefault() { prevented = true; } });
+            assert.equal(prevented, key === "Enter" || key === " ");
+            return result;
+          }
+        };
+      }
+    }
+  });
+  return { buttons, elements, rows, showPanel };
+}
 
+const extraPreset = { id: "another-prompt", summary: "第二条测试摘要", body: "Second test prompt." };
+const fixturePresets = [...promptPresets, extraPreset];
+const clipboardWrites = [];
+let clipboardAccesses = 0;
+let clipboardWrite;
+const navigatorWithClipboard = {
+  get clipboard() {
+    clipboardAccesses++;
+    return clipboard;
+  }
+};
+const clipboard = {
+  async setContent(content) {
+    assert.equal(Object.keys(content).length, 1);
+    assert.equal(typeof content["text/plain"], "string");
+    clipboardWrites.push(content["text/plain"]);
+    await clipboardWrite;
+  }
+};
+const fixturePanel = loadPanel(fixturePresets, navigatorWithClipboard);
+const [firstRow, secondRow] = fixturePanel.rows;
+const fixtureFeedback = fixturePanel.elements["prompt-feedback"];
+fixturePanel.buttons["open-prompt-library"]();
+assert.deepEqual(fixturePanel.rows.map(row => row.textContent), fixturePresets.map(entry => entry.summary));
+const promptsByRowId = new Map(fixturePresets.map(entry => [`prompt-${entry.id}`, entry]));
+assert.deepEqual(fixturePanel.rows.map(row => promptsByRowId.get(row.id)), fixturePresets);
+assert.equal(clipboardAccesses, 0);
+await firstRow.click();
+assert.equal(fixtureFeedback.textContent, "已复制提示词");
+await secondRow.click();
+assert.equal(fixtureFeedback.textContent, "已复制提示词");
+assert.deepEqual(clipboardWrites.splice(0), [expectedPromptBody, extraPreset.body]);
+
+let rejectWrite;
+clipboardWrite = new Promise((_resolve, reject) => { rejectWrite = reject; });
+const failedCopy = secondRow.click();
+assert.equal(fixtureFeedback.textContent, "");
+assert.ok(fixturePanel.rows.every(row => row["aria-disabled"] === "true"));
+rejectWrite(new Error("剪贴板权限被拒绝"));
+await failedCopy;
+assert.equal(fixtureFeedback.textContent, "复制失败，请再点一次重试");
+assert.equal(fixturePanel.elements["prompt-library-view"].style.display, "flex");
+assert.ok(fixturePanel.rows.every(row => row["aria-disabled"] === "false"));
+
+let finishWrite;
+clipboardWrite = new Promise(resolve => { finishWrite = resolve; });
+const retriedCopy = secondRow.click();
+await secondRow.click();
+await firstRow.click();
+await firstRow.keydown("Enter");
+assert.deepEqual(clipboardWrites, [extraPreset.body, extraPreset.body]);
+assert.equal(fixtureFeedback.textContent, "");
+finishWrite();
+await retriedCopy;
+assert.equal(fixtureFeedback.textContent, "已复制提示词");
+assert.ok(fixturePanel.rows.every(row => row["aria-disabled"] === "false"));
+fixturePanel.buttons["close-prompt-library"]();
+fixturePanel.buttons["open-prompt-library"]();
+assert.equal(fixtureFeedback.textContent, "");
+await firstRow.keydown("Enter", true);
+await firstRow.keydown("Escape");
+await firstRow.keydown(" ");
+assert.deepEqual(clipboardWrites.splice(0), [extraPreset.body, extraPreset.body, expectedPromptBody]);
+
+const noClipboardPanel = loadPanel(promptPresets);
+noClipboardPanel.buttons["open-prompt-library"]();
+await noClipboardPanel.rows[0].click();
+assert.equal(noClipboardPanel.elements["prompt-feedback"].textContent, "复制失败，请再点一次重试");
+assert.equal(noClipboardPanel.rows[0]["aria-disabled"], "false");
+
+const { buttons, elements, rows, showPanel } = loadPanel(promptPresets, navigatorWithClipboard);
 const { status, feedback } = elements;
+const openPromptLibrary = buttons["open-prompt-library"];
+const closePromptLibrary = buttons["close-prompt-library"];
 const inspect = buttons.inspect;
 const create = buttons["create-group"];
 const check = buttons["check-frame"];
 const cancel = buttons["cancel-adjustment"];
+const exportGroup = buttons["export-group"];
+const expand = buttons["expand-frame"];
+const preview = buttons["preview-rectangle"];
+const apply = buttons["apply-rectangle"];
+const cancelRepair = buttons["cancel-repair"];
 showPanel();
 assert.match(status.textContent, /请先打开/);
+openPromptLibrary();
+assert.equal(elements["main-view"].style.display, "none");
+assert.equal(elements["prompt-library-view"].style.display, "flex");
+assert.deepEqual(rows.map(row => row.textContent), [promptPresets[0].summary]);
+assert.equal(rows[0].role, "button");
+assert.equal(rows[0].tabindex, "0");
+closePromptLibrary();
+assert.deepEqual(clipboardWrites, []);
+assert.equal(elements["main-view"].style.display, "flex");
+assert.equal(elements["prompt-library-view"].style.display, "none");
+openPromptLibrary();
+for (let attempt = 0; attempt < 2; attempt++) {
+  await rows[0].click();
+  assert.equal(elements["prompt-feedback"].textContent, "已复制提示词");
+  assert.deepEqual(clipboardWrites.splice(0), [expectedPromptBody]);
+}
+closePromptLibrary();
+assert.equal(elements["main-view"].style.display, "flex");
+assert.equal(elements["prompt-library-view"].style.display, "none");
+assert.match(status.textContent, /请先打开/);
+assert.equal(folderPicks, 0);
 
 const doc = sample(1, "测试.psd", 4000, 3000);
 app.documents.push(doc);
@@ -229,7 +390,7 @@ const secondDoc = sample(2, "广色域.psd", 4200, 3200);
 app.documents.push(secondDoc);
 app.activeDocument = secondDoc;
 inspect();
-assert.equal(status.textContent, "广色域.psd\n画布 4200 × 3200 px\n当前没有活动选区");
+assert.equal(status.textContent, "广色域.psd\n画布 4200 × 3200 px\n最近一次读数 · 当前没有活动选区");
 app.activeDocument = doc;
 onDocumentEvent("select");
 
@@ -249,17 +410,139 @@ for (const [bounds, solid, expected] of [
   [null, false, /没有取景框/],
   [valid, false, /无羽化/],
   [{ ...valid, left: -1 }, true, /位于画布内/],
-  [{ ...valid, right: 1799 }, true, /截到了目标/],
-  [valid, true, /取景框有效 · 1840 × 1260 px/]
+  [{ ...valid, left: 440.5 }, true, /非整数像素/],
 ]) {
   Object.assign(doc.selection, { bounds, solid });
   await check();
   assert.match(feedback.textContent, expected);
+  const reason = feedback.textContent;
+  await exportGroup();
+  assert.equal(feedback.textContent, reason);
+  assert.equal(app.documents.length, 2);
+  assert.equal(entries.length, 2);
   assert.equal(doc.selection.bounds, bounds);
   assert.equal(doc.selection.solid, solid);
 }
 
+Object.assign(doc.selection, { bounds: target, solid: true });
+await check();
+assert.match(feedback.textContent, /取景框有效 · 800 × 600 px/);
+assert.equal(doc.selection.bounds, target);
+assert.equal(doc.selection.solid, true);
+
 const actualChannel = doc.channels[0];
+for (const [side, label, delta] of [
+  ["left", "左", 1], ["top", "上", 1], ["right", "右", -1], ["bottom", "下", -1]
+]) {
+  const clipped = { ...valid, [side]: target[side] + delta };
+  doc.selection.bounds = clipped;
+  await check();
+  assert.equal(feedback.textContent, `${label}边截掉目标 1 px，请向${label}扩展至少 1 px。`);
+  const reason = feedback.textContent;
+  await exportGroup();
+  assert.equal(feedback.textContent, reason);
+  assert.equal(doc.selection.bounds, clipped);
+  await expand();
+  assert.match(feedback.textContent, /已扩展至完整目标/);
+  const expanded = { ...valid, [side]: target[side] };
+  assert.deepEqual({ ...doc.selection.bounds }, expanded);
+  assert.equal(doc.selection.solid, true);
+  assert.equal(doc.channels[0], actualChannel);
+}
+
+const clippedCorner = { ...valid, left: 1001, top: 902 };
+doc.selection.bounds = clippedCorner;
+await check();
+assert.equal(feedback.textContent,
+  "左边截掉目标 1 px，请向左扩展至少 1 px。\n上边截掉目标 2 px，请向上扩展至少 2 px。");
+
+Object.assign(doc.selection, { bounds: valid, solid: false });
+const beforePreview = [historySuspensions, channelLoads];
+await preview();
+assert.deepEqual([historySuspensions, channelLoads], beforePreview);
+assert.equal(elements["repair-preview"].style.display, "flex");
+assert.match(elements["preview-bounds"].textContent, /1840 × 1260 px\n左 440、上 540、右 2280、下 1800 px/);
+assert.equal(doc.selection.bounds, valid);
+assert.equal(doc.selection.solid, false);
+const mainViewReadouts = [status.textContent, feedback.textContent, elements["preview-bounds"].textContent];
+openPromptLibrary();
+closePromptLibrary();
+assert.deepEqual([status.textContent, feedback.textContent, elements["preview-bounds"].textContent], mainViewReadouts);
+assert.equal(elements["repair-preview"].style.display, "flex");
+assert.equal(elements["apply-rectangle"].disabled, false);
+assert.equal(doc.selection.bounds, valid);
+assert.deepEqual([historySuspensions, channelLoads], beforePreview);
+await cancelRepair();
+assert.equal(elements["repair-preview"].style.display, "none");
+assert.equal(elements["apply-rectangle"].disabled, true);
+assert.equal(doc.selection.bounds, valid);
+assert.equal(doc.selection.solid, false);
+assert.deepEqual([historySuspensions, channelLoads], beforePreview);
+
+await preview();
+const adjusted = { ...valid, right: 2281 };
+doc.selection.bounds = adjusted;
+const previewMessage = feedback.textContent;
+for (const event of ["set", "transform"]) {
+  assert.ok(subscribedEvents.includes(event));
+  onDocumentEvent(event);
+}
+assert.equal(timers.size, 1);
+const [timer, refresh] = timers.entries().next().value;
+timers.delete(timer);
+refresh();
+assert.equal(timers.size, 0);
+assert.match(status.textContent, /最近一次读数.*1841 × 1260 px\n左 440、上 540、右 2281、下 1800 px/);
+assert.equal(feedback.textContent, previewMessage);
+assert.equal(elements["apply-rectangle"].disabled, true);
+assert.deepEqual([historySuspensions, channelLoads], beforePreview);
+await apply();
+assert.match(feedback.textContent, /预览已失效/);
+assert.equal(doc.selection.bounds, adjusted);
+
+doc.selection.bounds = { ...valid, right: doc.width + 1 };
+await preview();
+assert.match(feedback.textContent, /位于画布内/);
+assert.equal(elements["apply-rectangle"].disabled, true);
+
+doc.selection.bounds = valid;
+await preview();
+doc.width++;
+await apply();
+assert.match(feedback.textContent, /预览已失效/);
+assert.equal(doc.selection.bounds, valid);
+assert.equal(doc.selection.solid, false);
+doc.width--;
+await preview();
+await apply();
+assert.match(feedback.textContent, /已应用外接矩形 · 1840 × 1260 px\n取景框已通过校验/);
+assert.deepEqual({ ...doc.selection.bounds }, valid);
+assert.equal(doc.selection.solid, true);
+
+doc.selection.solid = false;
+doc.selection.bounds = clippedCorner;
+await preview();
+doc.failRectangle = true;
+await apply();
+assert.match(feedback.textContent, /设置矩形失败/);
+assert.equal(doc.selection.bounds, clippedCorner);
+assert.equal(doc.selection.solid, false);
+doc.failRectangle = false;
+await preview();
+await apply();
+assert.match(feedback.textContent, /已应用外接矩形.*\n左边截掉目标 1 px.*\n上边截掉目标 2 px/);
+assert.deepEqual({ ...doc.selection.bounds }, clippedCorner);
+assert.equal(doc.selection.solid, true);
+assert.equal(elements["apply-rectangle"].disabled, true);
+await expand();
+assert.deepEqual({ ...doc.selection.bounds }, { ...valid, left: target.left, top: target.top });
+assert.equal(doc.channels[0], actualChannel);
+assert.equal(actualChannel.bounds, target);
+assert.equal(actualChannel.solid, false);
+
+doc.selection.bounds = valid;
+await check();
+assert.match(feedback.textContent, /取景框有效 · 1840 × 1260 px/);
 doc.channels[0] = { ...actualChannel, id: nextChannelId++ };
 await check();
 assert.match(feedback.textContent, /找不到本组/);
@@ -269,16 +552,21 @@ await check();
 assert.match(feedback.textContent, /目标范围已变化/);
 assert.equal(doc.selection.bounds, valid);
 actualChannel.bounds = target;
+doc.failLoad = true;
+await check();
+assert.match(feedback.textContent, /载入 AI_MASK5 通道失败：宿主无法载入通道/);
+assert.equal(doc.selection.bounds, valid);
+doc.failLoad = false;
 
 app.activeDocument = secondDoc;
 onDocumentEvent("select");
-assert.doesNotMatch(feedback.textContent, /AI_MASK5/);
+assert.doesNotMatch(status.textContent, /AI_MASK5/);
 await cancel();
 assert.equal(secondDoc.channels.length, 0);
 assert.equal(secondDoc.selection.bounds, null);
 app.activeDocument = doc;
 onDocumentEvent("select");
-assert.match(feedback.textContent, /第 5 组/);
+assert.match(status.textContent, /第 5 组/);
 await cancel();
 assert.equal(doc.selection.bounds, target);
 assert.equal(doc.selection.solid, false);
@@ -302,7 +590,6 @@ assert.equal(doc.selection.bounds.right, 1202);
 assert.equal(doc.selection.bounds.bottom, 902);
 assert.equal(entries.length, 2);
 
-const exportGroup = buttons["export-group"];
 let copyId = 10;
 doc.bitsPerChannel = 16;
 doc.colorProfileName = "Adobe RGB (1998)";
@@ -310,6 +597,7 @@ async function duplicate(name, mergeLayersOnly) {
   const doc = this;
   assert.equal(modal, true);
   assert.equal(mergeLayersOnly, true);
+  if (doc.failDuplicate) throw new Error("宿主无法复制");
   const copy = sample(copyId++, name, doc.width, doc.height);
   copy.bitsPerChannel = doc.bitsPerChannel;
   copy.colorProfileName = doc.colorProfileName;
@@ -342,10 +630,27 @@ assert.equal(entries.length, 2);
 assert.equal(app.documents.length, 2);
 
 const finalFrame = { left: 0, top: 0, right: 1840, bottom: 1260 };
+const shortFrame = { ...finalFrame, left: 1 };
+doc.selection.bounds = shortFrame;
+await exportGroup();
+assert.equal(feedback.textContent, "左边截掉目标 1 px，请向左扩展至少 1 px。");
+assert.equal(doc.selection.bounds, shortFrame);
+assert.equal(entries.length, 2);
+assert.equal(app.documents.length, 2);
+await expand();
+assert.deepEqual({ ...doc.selection.bounds }, finalFrame);
+
+doc.failDuplicate = true;
+await exportGroup();
+assert.match(feedback.textContent, /复制副本失败\n宿主无法复制/);
+assert.equal(entries.length, 2);
+assert.equal(app.documents.length, 2);
+doc.failDuplicate = false;
+
 doc.selection.bounds = Object.create(finalFrame);
 folder.failReference = true;
 await exportGroup();
-assert.match(feedback.textContent, /参考图保存失败/);
+assert.match(feedback.textContent, /保存参考图失败\n参考图保存失败/);
 assert.equal(entries.length, 2);
 assert.equal(app.documents.length, 2);
 assert.equal(elements["export-group"].disabled, false);
@@ -399,10 +704,10 @@ await changeFolder();
 assert.match(feedback.textContent, /已取消更换/);
 await changeFolder();
 assert.match(feedback.textContent, /素材目录已有 SOURCE_5\.PNG/);
-assert.match(feedback.textContent, /素材目录：冲突测试目录/);
+assert.match(status.textContent, /素材目录：冲突测试目录/);
 const retainedFrame = photo.selection.bounds;
 await changeFolder();
-assert.match(feedback.textContent, /素材目录：重试目录/);
+assert.match(status.textContent, /素材目录：重试目录/);
 assert.equal(photo.channels[0], mask);
 assert.equal(photo.selection.bounds, retainedFrame);
 
@@ -467,6 +772,25 @@ assert.deepEqual([firstCopy.width, firstCopy.height], [1600, 1200]);
 app.activeDocument = original;
 original.selection.bounds = edge;
 await create();
+const secondMask = original.channels[1];
+const adjustedFrame = { left: 0, top: 0, right: 1100, bottom: 825 };
+original.selection.bounds = adjustedFrame;
+const folderPicksBeforeCopy = folderPicks;
+const hostReadsBeforeCopy = [historySuspensions, channelLoads];
+openPromptLibrary();
+await rows[0].click();
+assert.equal(elements["prompt-feedback"].textContent, "已复制提示词");
+assert.deepEqual(clipboardWrites.splice(0), [expectedPromptBody]);
+closePromptLibrary();
+assert.equal(app.activeDocument, original);
+assert.equal(original.selection.bounds, adjustedFrame);
+assert.equal(original.selection.solid, true);
+assert.equal(original.channels[1], secondMask);
+assert.equal(secondMask.bounds, edge);
+assert.deepEqual([historySuspensions, channelLoads], hostReadsBeforeCopy);
+await check();
+assert.match(feedback.textContent, /取景框有效 · 1100 × 825 px/);
+
 empty.failReference = true;
 await exportGroup();
 assert.deepEqual(empty.entries, firstPair);
@@ -487,7 +811,12 @@ assert.ok(app.documents.includes(firstCopy));
 assert.match(firstCopy.title, /第 1 组/);
 assert.deepEqual([firstCopy.width, firstCopy.height], [1600, 1200]);
 assert.match(secondCopy.title, /第 2 组/);
-assert.deepEqual([secondCopy.width, secondCopy.height], [1202, 902]);
+assert.deepEqual([secondCopy.width, secondCopy.height], [1100, 825]);
+assert.equal(empty.entries[2].markerOpacity, undefined);
+assert.equal(empty.entries[3].markerOpacity, 35);
+assert.equal(folderPicks, folderPicksBeforeCopy);
 assert.equal(folderChoices.length, 0);
 
-console.log("通过：面板接线、建组与取景、多组导出、同名保护、失败回滚及换目录重试（模拟宿主）");
+console.log("通过：提示词库导航、纯文本复制、条目绑定、失败重试及连续点击（模拟宿主）");
+console.log("通过：调整取景后复制提示词，返回并沿用原通道、选区、组号和目录导出（模拟宿主）");
+console.log("通过：面板接线、取景校验与修正、通知刷新、多组导出、同名保护、失败回滚及重试（模拟宿主）");

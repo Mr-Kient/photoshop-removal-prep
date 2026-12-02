@@ -1,5 +1,6 @@
 const { action, app, constants, core } = require("photoshop");
 const { entrypoints, storage } = require("uxp");
+const promptPresets = require("./prompt-presets.js");
 
 const sessions = new Map();
 const sides = ["left", "top", "right", "bottom"];
@@ -7,12 +8,21 @@ const inspectButton = document.getElementById("inspect");
 const createButton = document.getElementById("create-group");
 const checkButton = document.getElementById("check-frame");
 const exportButton = document.getElementById("export-group");
+const expandButton = document.getElementById("expand-frame");
+const previewButton = document.getElementById("preview-rectangle");
+const applyButton = document.getElementById("apply-rectangle");
+const cancelRepairButton = document.getElementById("cancel-repair");
 const folderButton = document.getElementById("change-folder");
 const cancelButton = document.getElementById("cancel-adjustment");
 const status = document.getElementById("status");
 const feedback = document.getElementById("feedback");
+const repairPreview = document.getElementById("repair-preview");
+const previewBounds = document.getElementById("preview-bounds");
+const mainView = document.getElementById("main-view");
+const promptLibraryView = document.getElementById("prompt-library-view");
 let busy = false;
 let displayedDocumentId;
+let refreshTimer;
 
 function activeDocument() {
   return app.documents.length ? app.activeDocument : null;
@@ -22,13 +32,18 @@ function sizeText(bounds) {
   return `${bounds.right - bounds.left} × ${bounds.bottom - bounds.top} px`;
 }
 
+function boundsText({ left, top, right, bottom }) {
+  return `左 ${left}、上 ${top}、右 ${right}、下 ${bottom} px`;
+}
+
 function errorMessage(error) {
   // Photoshop 也会以字符串拒绝模态操作。
   return error?.message || String(error).replace(/^Error:\s*/, "");
 }
 
-function refreshPanel(message = "") {
+function refreshPanel(message) {
   let doc;
+  let session;
   try {
     const openIds = new Set();
     app.documents.forEach(openDoc => openIds.add(openDoc.id));
@@ -37,11 +52,21 @@ function refreshPanel(message = "") {
     }
 
     doc = activeDocument();
-    displayedDocumentId = doc?.id;
+    session = sessions.get(doc?.id);
     if (doc) {
-      const bounds = doc.selection.bounds;
-      const selection = bounds ? `选区外接矩形 ${sizeText(bounds)}` : "当前没有活动选区";
-      status.textContent = `${doc.title}\n画布 ${doc.width} × ${doc.height} px\n${selection}`;
+      const frame = readFrameBounds(doc);
+      const selection = frame
+        ? `最近一次读数 · 选区外接矩形 ${sizeText(frame)}\n${boundsText(frame)}`
+        : "最近一次读数 · 当前没有活动选区";
+      const group = session?.group;
+      const groupInfo = group
+        ? `\n第 ${group.number} 组 · ${group.channelName}\n素材目录：${session.folder.name}\n目标 ${boundsText(group.target)}`
+        : "";
+      status.textContent = `${doc.title}\n画布 ${doc.width} × ${doc.height} px\n${selection}${groupInfo}`;
+      if (session?.framePreview && (!sameBounds(frame, session.framePreview.frame) ||
+          doc.width !== group.canvas.right || doc.height !== group.canvas.bottom)) {
+        delete session.framePreview;
+      }
     } else {
       status.textContent = "请先打开一个 Photoshop 文档。";
     }
@@ -49,16 +74,22 @@ function refreshPanel(message = "") {
     status.textContent = `读取文档失败：${errorMessage(error)}`;
   }
 
-  const session = sessions.get(doc?.id);
   const group = session?.group;
-  const instructions = group
-    ? `第 ${group.number} 组 · ${group.channelName}\n素材目录：${session.folder.name}\n用「选择 → 变换选区」调整取景，或重画无羽化的矩形。`
+  if (message !== undefined || doc?.id !== displayedDocumentId) feedback.textContent = message || "";
+  displayedDocumentId = doc?.id;
+  const preview = session?.framePreview;
+  repairPreview.style.display = preview ? "flex" : "none";
+  previewBounds.textContent = preview
+    ? `将采用的外接矩形 · ${sizeText(preview.rectangle)}\n${boundsText(preview.rectangle)}`
     : "";
-  feedback.textContent = [instructions, message].filter(Boolean).join("\n");
   inspectButton.disabled = busy;
   createButton.disabled = busy || Boolean(group);
   checkButton.disabled = busy || !group;
   exportButton.disabled = busy || !group;
+  expandButton.disabled = busy || !group;
+  previewButton.disabled = busy || !group;
+  applyButton.disabled = busy || !preview;
+  cancelRepairButton.disabled = busy || !preview;
   folderButton.disabled = busy || !group;
   cancelButton.disabled = busy || !group;
 }
@@ -75,6 +106,13 @@ function contains(outer, inner) {
 function hasArea(bounds) {
   return bounds && sides.every(side => Number.isFinite(bounds[side])) &&
     bounds.right > bounds.left && bounds.bottom > bounds.top;
+}
+
+function readFrameBounds(doc) {
+  const bounds = doc.selection.bounds;
+  if (!hasArea(bounds)) return null;
+  const { left, top, right, bottom } = bounds;
+  return { left, top, right, bottom };
 }
 
 function clipToCanvas(bounds, { right, bottom }) {
@@ -180,48 +218,145 @@ async function createGroup(doc, session) {
   }, { commandName });
 
   sessions.set(doc.id, { folder, group });
-  return `建议取景 ${sizeText(frame)}`;
+  return `建议取景 ${sizeText(frame)}\n平移或沿轴缩放取景框后按回车提交。也可重画无羽化的矩形。`;
 }
 
-async function validateFrame(doc, group, hostControl) {
+function inspectFrameGeometry(doc, group) {
   requireActive(doc);
   const { canvas, target } = group;
+  const frame = readFrameBounds(doc);
+  const result = { frame, target };
+  const invalid = (issue, message) => ({ ...result, issue, message });
   if (doc.width !== canvas.right || doc.height !== canvas.bottom) {
-    throw new Error("画布尺寸已变化，请结束调整后重新建组。");
+    return invalid("canvasChanged", "画布尺寸已变化，请结束调整后重新建组。");
   }
 
-  const bounds = doc.selection.bounds;
-  if (!hasArea(bounds)) throw new Error("当前没有取景框，请在画布上重画矩形选区。");
-  const { left, top, right, bottom } = bounds;
-  const frame = { left, top, right, bottom };
-  if (!doc.selection.solid || !sides.every(side => Number.isInteger(frame[side]))) {
-    throw new Error("请重画无羽化、填满像素的矩形选区。");
+  if (!frame) return invalid("empty", "当前没有取景框，请在画布上重画矩形选区。");
+  if (!contains(canvas, frame)) {
+    return invalid("outsideCanvas", "取景框须位于画布内，请移回画布或重画。");
   }
-  if (!contains(canvas, frame)) throw new Error("取景框须位于画布内，请移回画布或重画。");
-  if (!contains(frame, target)) throw new Error("取景框截到了目标，请扩大矩形以覆盖整组。");
+  if (!doc.selection.solid) {
+    return invalid("nonSolid", "取景框形状无效，可能有旋转、羽化或空洞。请重画无羽化矩形，或按外接矩形取景。");
+  }
+  if (!sides.every(side => Number.isInteger(frame[side]))) {
+    return invalid("fractional", "取景框边界含非整数像素，请重画落在整数像素上的矩形。");
+  }
+  if (!contains(frame, target)) {
+    const gaps = [
+      ["左", frame.left - target.left],
+      ["上", frame.top - target.top],
+      ["右", target.right - frame.right],
+      ["下", target.bottom - frame.bottom]
+    ];
+    const message = gaps.filter(([, pixels]) => pixels > 0)
+      .map(([side, pixels]) => `${side}边截掉目标 ${pixels} px，请向${side}扩展至少 ${pixels} px。`)
+      .join("\n");
+    return invalid("targetClipped", message);
+  }
+  return result;
+}
 
-  const channel = await findGroupChannel(doc, group);
-  if (!channel || channel.name !== group.channelName) {
-    throw new Error(`找不到本组的 ${group.channelName} 通道，请结束调整后重新建组。`);
+async function targetChannelIssue(doc, group, hostControl) {
+  let channel;
+  try {
+    channel = await findGroupChannel(doc, group);
+  } catch (error) {
+    return `读取 ${group.channelName} 通道失败：${errorMessage(error)}`;
+  }
+  if (channel?.name !== group.channelName) {
+    return `找不到本组的 ${group.channelName} 通道，请结束调整后重新建组。`;
   }
 
   // 暂时载入通道读边界，回滚选区变更以保留用户刚确认的矩形。
   const history = await hostControl.suspendHistory({ documentID: doc.id, name: "校验取景框" });
-  await doc.selection.load(channel, constants.SelectionType.REPLACE);
-  const savedTarget = targetBounds(doc.selection, canvas);
-  await hostControl.resumeHistory(history, false);
-  if (!sameBounds(savedTarget, target)) {
-    throw new Error(`${group.channelName} 的目标范围已变化，请结束调整后重新建组。`);
+  let savedTarget;
+  try {
+    await doc.selection.load(channel, constants.SelectionType.REPLACE);
+    savedTarget = targetBounds(doc.selection, group.canvas);
+  } catch (error) {
+    return `载入 ${group.channelName} 通道失败：${errorMessage(error)}`;
+  } finally {
+    await hostControl.resumeHistory(history, false);
   }
-  return frame;
+  if (!sameBounds(savedTarget, group.target)) {
+    return `${group.channelName} 的目标范围已变化，请结束调整后重新建组。`;
+  }
+}
+
+async function validateFrame(doc, group, hostControl) {
+  const result = inspectFrameGeometry(doc, group);
+  if (result.issue) return result;
+  const message = await targetChannelIssue(doc, group, hostControl);
+  return message ? { ...result, issue: "channel", message } : result;
 }
 
 async function checkFrame(doc, { group }) {
-  let frame;
+  let result;
   await core.executeAsModal(async ({ hostControl }) => {
-    frame = await validateFrame(doc, group, hostControl);
+    result = await validateFrame(doc, group, hostControl);
   }, { commandName: "校验取景框" });
-  return `取景框有效 · ${sizeText(frame)}`;
+  return result.message || `取景框有效 · ${sizeText(result.frame)}\n校验时 ${boundsText(result.frame)}`;
+}
+
+function previewRectangle(doc, session) {
+  const { group } = session;
+  const { frame, issue, message } = inspectFrameGeometry(doc, group);
+  delete session.framePreview;
+  if (issue !== "nonSolid") return message || "当前取景框已是实心矩形。";
+  session.framePreview = { frame, rectangle: clipToCanvas(frame, group.canvas) };
+}
+
+function cancelRepair(_doc, session) {
+  delete session.framePreview;
+  return "已取消修正。";
+}
+
+async function repairFrame(doc, session, usePreview) {
+  const { group, framePreview } = session;
+  const commandName = usePreview ? "应用外接矩形" : "扩展至完整目标";
+  let message;
+  await core.executeAsModal(async context => {
+    const { hostControl } = context;
+    const result = inspectFrameGeometry(doc, group);
+    const { frame, target, issue } = result;
+    let rectangle;
+    if (usePreview) {
+      delete session.framePreview;
+      if (issue !== "nonSolid" || !sameBounds(frame, framePreview?.frame)) {
+        message = "取景预览已失效，请重新按外接矩形取景。";
+        return;
+      }
+      rectangle = framePreview.rectangle;
+    } else {
+      if (issue !== "targetClipped") {
+        message = result.message || "当前取景框已完整覆盖目标。";
+        return;
+      }
+      rectangle = {
+        left: Math.min(frame.left, target.left),
+        top: Math.min(frame.top, target.top),
+        right: Math.max(frame.right, target.right),
+        bottom: Math.max(frame.bottom, target.bottom)
+      };
+    }
+    message = await targetChannelIssue(doc, group, hostControl);
+    if (message) return;
+
+    const history = await hostControl.suspendHistory({ documentID: doc.id, name: commandName });
+    await doc.selection.selectRectangle(rectangle, constants.SelectionType.REPLACE, 0);
+    const applied = inspectFrameGeometry(doc, group);
+    if (!sameBounds(applied.frame, rectangle) || (applied.issue && applied.issue !== "targetClipped")) {
+      throw new Error(applied.message || "Photoshop 应用的取景边界与预期不符。");
+    }
+    if (context.isCancelled) throw new Error("已取消修正。");
+    await hostControl.resumeHistory(history, true);
+    delete session.framePreview;
+    message = [
+      `已${commandName} · ${sizeText(applied.frame)}`,
+      applied.message || "取景框已通过校验，可以导出。"
+    ].join("\n");
+  }, { commandName });
+  return message;
 }
 
 async function addReferenceLayer(copy, channelName) {
@@ -328,19 +463,27 @@ async function exportGroup(doc, session) {
     await savePngCopy(copy, entry);
   }
 
-  let frame;
+  let result;
+  let stage = "检查素材目录";
   try {
     await requireAvailableNames(folder, names);
+    stage = "进入 Photoshop 导出模式";
     await core.executeAsModal(async context => {
       const { hostControl } = context;
-      frame = await validateFrame(doc, group, hostControl);
+      stage = "校验取景框";
+      result = await validateFrame(doc, group, hostControl);
+      if (result.issue) return;
+      const { frame } = result;
+      stage = "复制副本";
       const copy = await doc.duplicate(`${doc.title} · 第 ${group.number} 组`, true);
       await hostControl.registerAutoCloseDocument(copy.id);
+      stage = "裁剪副本";
       await copy.selection.deselect();
       await copy.crop(frame);
       if (copy.width !== frame.right - frame.left || copy.height !== frame.bottom - frame.top) {
         throw new Error("裁剪副本尺寸与最终取景框不符。");
       }
+      stage = "转换副本为 8 位 sRGB";
       const profile = "sRGB IEC61966-2.1";
       if (copy.colorProfileName !== profile) {
         await copy.convertProfile(profile, constants.Intent.RELATIVECOLORIMETRIC, true, true);
@@ -353,13 +496,18 @@ async function exportGroup(doc, session) {
       }
       copy.activeChannels = copy.componentChannels;
 
+      stage = "保存原图";
       await stagePng(copy, "source");
+      stage = "生成参考图标记";
       const marker = await addReferenceLayer(copy, group.channelName);
+      stage = "保存参考图";
       await stagePng(copy, "reference");
+      stage = "恢复副本的干净画面";
       marker.visible = false;
 
       for (const [index, file] of files.entries()) {
         const name = names[index];
+        stage = `发布 ${name}`;
         file.metadata = await file.entry.getMetadata();
         await requireAvailableNames(folder, [name]);
         if (context.isCancelled) throw new Error("已取消导出。");
@@ -372,16 +520,19 @@ async function exportGroup(doc, session) {
         file.publishedName = name;
       }
       if (context.isCancelled) throw new Error("已取消导出。");
+      stage = "保留裁剪副本";
       await hostControl.unregisterAutoCloseDocument(copy.id);
     }, { commandName: "导出局部去除素材" });
   } catch (error) {
     const leftovers = await cleanupExport(folder, files);
     const warning = leftovers.length ? `\n以下文件未能自动清理，请检查目录：${leftovers.join("、")}` : "";
-    throw new Error(`导出失败：${errorMessage(error)}${warning}`);
+    throw new Error(`${stage}失败\n${errorMessage(error)}${warning}`);
   }
 
+  if (result.issue) return result.message;
   delete session.group;
-  return `第 ${group.number} 组已导出 · ${sizeText(frame)}\n${names.join("、")}\n裁剪副本已保留在 Photoshop 中。`;
+  delete session.framePreview;
+  return `第 ${group.number} 组已导出 · ${sizeText(result.frame)}\n导出时 ${boundsText(result.frame)}\n${names.join("、")}\n裁剪副本已保留在 Photoshop 中。`;
 }
 
 async function cancelAdjustment(doc, session) {
@@ -395,6 +546,7 @@ async function cancelAdjustment(doc, session) {
     restored = true;
   }, { commandName: "结束取景调整" });
   delete session.group;
+  delete session.framePreview;
   return restored
     ? `已载回 ${group.channelName} 中的目标选区，通道保留。`
     : "已结束调整。原通道已不存在，无法载回目标选区。";
@@ -420,19 +572,82 @@ async function runAction(operation, needsGroup, progress = "") {
   }
 }
 
+const promptList = document.getElementById("prompt-list");
+const promptFeedback = document.getElementById("prompt-feedback");
+const promptRows = [];
+let copyingPrompt = false;
+
+async function copyPrompt(body) {
+  if (copyingPrompt) return;
+  copyingPrompt = true;
+  promptFeedback.textContent = "";
+  for (const row of promptRows) row.setAttribute("aria-disabled", "true");
+  try {
+    await navigator.clipboard.setContent({ "text/plain": body });
+    promptFeedback.textContent = "已复制提示词";
+  } catch {
+    promptFeedback.textContent = "复制失败，请再点一次重试";
+  } finally {
+    copyingPrompt = false;
+    for (const row of promptRows) row.setAttribute("aria-disabled", "false");
+  }
+}
+
+for (const entry of promptPresets) {
+  // UXP 的原生按钮使用单行标签，摘要需要可换行的块元素。
+  const row = document.createElement("div");
+  row.setAttribute("role", "button");
+  row.setAttribute("tabindex", "0");
+  row.className = "prompt-entry";
+  row.id = `prompt-${entry.id}`;
+  row.textContent = entry.summary;
+  row.addEventListener("click", () => copyPrompt(entry.body));
+  row.addEventListener("keydown", event => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    if (!event.repeat) return copyPrompt(entry.body);
+  });
+  promptRows.push(row);
+  promptList.appendChild(row);
+}
+
+function showPromptLibrary(visible) {
+  if (visible) promptFeedback.textContent = "";
+  mainView.style.display = visible ? "none" : "flex";
+  promptLibraryView.style.display = visible ? "flex" : "none";
+}
+
 entrypoints.setup({
   panels: {
     removalPrep: { show: () => refreshPanel() }
   }
 });
-inspectButton.addEventListener("click", () => refreshPanel());
+document.getElementById("open-prompt-library").addEventListener("click", () => showPromptLibrary(true));
+document.getElementById("close-prompt-library").addEventListener("click", () => showPromptLibrary(false));
+inspectButton.addEventListener("click", () => refreshPanel(""));
 createButton.addEventListener("click", () => runAction(createGroup, false));
 checkButton.addEventListener("click", () => runAction(checkFrame, true));
 exportButton.addEventListener("click", () => runAction(exportGroup, true, "正在导出素材…"));
+expandButton.addEventListener("click", () => runAction((doc, session) => repairFrame(doc, session, false), true));
+previewButton.addEventListener("click", () => runAction(previewRectangle, true));
+applyButton.addEventListener("click", () => runAction((doc, session) => repairFrame(doc, session, true), true));
+cancelRepairButton.addEventListener("click", () => runAction(cancelRepair, true));
 folderButton.addEventListener("click", () => runAction(changeFolder, true));
 cancelButton.addEventListener("click", () => runAction(cancelAdjustment, true));
 
-const documentEvents = ["make", "open", "select", "close", "modalJavaScriptScopeExit"];
+const documentEvents = [
+  "make", "open", "select", "close", "modalJavaScriptScopeExit",
+  "set", "transform", "move", "undoEvent", "canvasSize", "imageSize", "crop"
+];
 action.addNotificationListener(documentEvents, event => {
-  if (!busy && (event === "close" || activeDocument()?.id !== displayedDocumentId)) refreshPanel();
+  if (busy) return;
+  if (event === "close" || activeDocument()?.id !== displayedDocumentId) {
+    refreshPanel();
+    return;
+  }
+  // 同一手势可能产生多条通知。合并后只读取边界，不载入通道。
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    if (!busy) refreshPanel();
+  }, 80);
 });
