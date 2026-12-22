@@ -4,6 +4,6 @@
   "private": true,
   "description": "Photoshop 局部去除素材准备插件开发骨架",
   "scripts": {
-    "check": "node --check plugin/panel.js && node scripts/check.mjs"
+    "check": "node --check plugin/panel.js && node --check plugin/custom-prompt-store.js && node scripts/check.mjs"
   }
 }

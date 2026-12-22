@@ -3,7 +3,7 @@
 ## 安装
 
 1. 准备桌面版 Photoshop 和 Adobe Creative Cloud 桌面应用。插件清单声明 Photoshop 最低版本为 25.0；项目的实机记录使用 Photoshop 27.8.0。
-2. 下载[局部去除素材 0.1.0 安装包](../releases/v0.1.0/photoshop-removal-prep-0.1.0.ccx)，在 Finder 或 Windows 文件资源管理器中双击。Creative Cloud 桌面应用会显示安装提示。核对名称「局部去除素材」与文件来源后，按提示确认安装。若提示关闭 Photoshop，先保存文档。日常使用无需安装 UXP Developer Tool 或开启开发者模式。[Adobe 安装说明](https://developer.adobe.com/uxp/guides/how-to/distribution/install/)
+2. 下载[局部去除素材 0.1.0 安装包](../../releases/v0.1.0/photoshop-removal-prep-0.1.0.ccx)，在 Finder 或 Windows 文件资源管理器中双击。Creative Cloud 桌面应用会显示安装提示。核对名称「局部去除素材」与文件来源后，按提示确认安装。若提示关闭 Photoshop，先保存文档。日常使用无需安装 UXP Developer Tool 或开启开发者模式。[Adobe 安装说明](https://developer.adobe.com/uxp/guides/how-to/distribution/install/)
 3. 启动或重新打开 Photoshop，从 **增效工具（Plugins）→ 局部去除素材** 打开面板。若菜单中找不到它，先在 Creative Cloud 的插件管理页面检查安装状态及 Photoshop 版本。开发者机器若已加载同 ID 的开发副本，先在开发工具中点 **Unload**，再安装并重新打开 Photoshop。
 
 ## 从目标选区到一组素材
@@ -25,7 +25,7 @@
 
 ## 复制并使用提示词
 
-提示词库随 0.2.0 候选版提供。[候选安装包](../releases/v0.2.0/photoshop-removal-prep-0.2.0.ccx)
+提示词库随 0.2.0 候选版提供。[候选安装包](../../releases/v0.2.0/photoshop-removal-prep-0.2.0.ccx)
 
 1. 在主面板底部点击 **提示词库**，再点击 **按红色标记移除人物、物体及其阴影和倒影**。
 2. 看到 **已复制提示词** 后，把完整提示词粘贴到生成工具的输入框。如果面板提示复制失败，再点击一次该条目。

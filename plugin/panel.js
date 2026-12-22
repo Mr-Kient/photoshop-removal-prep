@@ -1,6 +1,7 @@
 const { action, app, constants, core } = require("photoshop");
 const { entrypoints, storage } = require("uxp");
 const promptPresets = require("./prompt-presets.js");
+const { createCustomPromptStore } = require("./custom-prompt-store.js");
 
 const sessions = new Map();
 const sides = ["left", "top", "right", "bottom"];
@@ -574,8 +575,14 @@ async function runAction(operation, needsGroup, progress = "") {
 
 const promptList = document.getElementById("prompt-list");
 const promptFeedback = document.getElementById("prompt-feedback");
+const promptStorageFeedback = document.getElementById("prompt-storage-feedback");
+const retryPromptLoadButton = document.getElementById("retry-prompt-load");
+const customPromptStore = createCustomPromptStore(storage, promptPresets);
 const promptRows = [];
 let copyingPrompt = false;
+let customPrompts;
+let promptLoadTask;
+let promptLoadFailed = false;
 
 async function copyPrompt(body) {
   if (copyingPrompt) return;
@@ -593,11 +600,12 @@ async function copyPrompt(body) {
   }
 }
 
-for (const entry of promptPresets) {
+function appendPromptRow(entry) {
   // UXP 的原生按钮使用单行标签，摘要需要可换行的块元素。
   const row = document.createElement("div");
   row.setAttribute("role", "button");
   row.setAttribute("tabindex", "0");
+  row.setAttribute("aria-disabled", String(copyingPrompt));
   row.className = "prompt-entry";
   row.id = `prompt-${entry.id}`;
   row.textContent = entry.summary;
@@ -611,10 +619,55 @@ for (const entry of promptPresets) {
   promptList.appendChild(row);
 }
 
+function appendPromptGroup(title, entries) {
+  if (!entries.length) return;
+  const heading = document.createElement("div");
+  heading.className = "prompt-group-title";
+  heading.textContent = title;
+  promptList.appendChild(heading);
+  for (const entry of entries) appendPromptRow(entry);
+}
+
+function renderPromptList() {
+  while (promptList.firstChild) promptList.removeChild(promptList.firstChild);
+  promptRows.length = 0;
+  appendPromptGroup("内置", promptPresets);
+  appendPromptGroup("自定义", customPrompts?.entries || []);
+}
+
+function updatePromptStorageFeedback() {
+  const skipped = customPrompts?.skippedCount || 0;
+  promptStorageFeedback.textContent = promptLoadTask ? "正在读取自定义提示词…"
+    : promptLoadFailed ? "无法读取自定义提示词"
+    : skipped ? `${skipped} 条自定义提示词未加载` : "";
+  retryPromptLoadButton.style.display = !promptLoadTask && (promptLoadFailed || skipped) ? "flex" : "none";
+}
+
+function loadCustomPrompts() {
+  if (promptLoadTask) return promptLoadTask;
+  promptLoadTask = customPromptStore.load().then(result => {
+    customPrompts = result;
+    promptLoadFailed = false;
+    if (promptLibraryView.style.display === "flex") renderPromptList();
+  }, () => {
+    promptLoadFailed = true;
+  }).finally(() => {
+    promptLoadTask = undefined;
+    if (promptLibraryView.style.display === "flex") updatePromptStorageFeedback();
+  });
+  updatePromptStorageFeedback();
+  return promptLoadTask;
+}
+
 function showPromptLibrary(visible) {
-  if (visible) promptFeedback.textContent = "";
   mainView.style.display = visible ? "none" : "flex";
   promptLibraryView.style.display = visible ? "flex" : "none";
+  if (visible) {
+    promptFeedback.textContent = "";
+    renderPromptList();
+    updatePromptStorageFeedback();
+    if (!customPrompts && !promptLoadFailed) return loadCustomPrompts();
+  }
 }
 
 entrypoints.setup({
@@ -624,6 +677,7 @@ entrypoints.setup({
 });
 document.getElementById("open-prompt-library").addEventListener("click", () => showPromptLibrary(true));
 document.getElementById("close-prompt-library").addEventListener("click", () => showPromptLibrary(false));
+retryPromptLoadButton.addEventListener("click", loadCustomPrompts);
 inspectButton.addEventListener("click", () => refreshPanel(""));
 createButton.addEventListener("click", () => runAction(createGroup, false));
 checkButton.addEventListener("click", () => runAction(checkFrame, true));

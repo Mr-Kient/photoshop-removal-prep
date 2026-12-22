@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import promptPresets from "../plugin/prompt-presets.js";
+import customPromptStore from "../plugin/custom-prompt-store.js";
 
 const plugin = new URL("../plugin/", import.meta.url);
 const manifest = JSON.parse(await readFile(new URL("manifest.json", plugin), "utf8"));
@@ -24,6 +25,111 @@ assert.deepEqual(promptPresets, [{
   summary: "按红色标记移除人物、物体及其阴影和倒影",
   body: expectedPromptBody
 }]);
+
+const formats = { utf8: Symbol("utf8") };
+function dataFolder(name, entries = []) {
+  return {
+    name, entries, isFolder: true,
+    async getEntries() {
+      if (this.failRead) throw new Error("目录不可读");
+      return entries.slice();
+    },
+    async createFolder(name) {
+      assert.ok(!entries.some(entry => entry.name === name));
+      const folder = dataFolder(name);
+      entries.push(folder);
+      return folder;
+    },
+    async createFile(name, { overwrite }) {
+      assert.equal(overwrite, false);
+      assert.ok(!entries.some(entry => entry.name === name));
+      const file = dataFile(name);
+      file.write = async (content, { format }) => {
+        assert.equal(format, formats.utf8);
+        file.content = content;
+        entries.push(file);
+      };
+      file.moveTo = async (destination, options) => {
+        assert.equal(destination, this);
+        assert.equal(options.overwrite, false);
+        this.beforeMove?.(options.newName);
+        if (entries.some(entry => entry.name === options.newName)) throw new Error("目标已存在");
+        file.name = options.newName;
+      };
+      file.delete = async () => { entries.splice(entries.indexOf(file), 1); };
+      return file;
+    }
+  };
+}
+
+function dataFile(name, content) {
+  return {
+    name, content, isFile: true,
+    async read({ format }) {
+      assert.equal(format, formats.utf8);
+      return this.content;
+    }
+  };
+}
+
+function dataStorage(root) {
+  return { formats, localFileSystem: { async getDataFolder() { return root; } } };
+}
+
+function record(sequence, summary, body) {
+  return { schemaVersion: 1, id: `custom-${sequence}`, summary, body };
+}
+
+function recordFile(sequence, summary, body) {
+  return dataFile(`${sequence}.json`, JSON.stringify(record(sequence, summary, body)));
+}
+
+const sampleA = record(1, "清理地面杂物", "移除标记区域内的杂物。\n\n  保留地砖接缝和原有光照。\n");
+const sampleB = record(2, "保留招牌文字", 'Keep the sign "A\\B" intact.\nPreserve the surrounding texture.');
+const root = dataFolder("plugin-data");
+const storageForRecordTest = dataStorage(root);
+const { createCustomPromptStore } = customPromptStore;
+let store = createCustomPromptStore(storageForRecordTest, promptPresets);
+assert.deepEqual(await store.load(), { entries: [], skippedCount: 0 });
+assert.deepEqual(root.entries, [], "读取空库不应创建目录");
+await assert.rejects(store.append("  ", sampleA.body), /请输入摘要/);
+await assert.rejects(store.append("A\nB", sampleA.body), /单行/);
+await assert.rejects(store.append(sampleA.summary, "\n \t"), /请输入提示词正文/);
+await assert.rejects(store.append(` ${promptPresets[0].summary} `, sampleA.body), /已有同名/);
+assert.deepEqual(root.entries, [], "输入不合法时不创建目录");
+assert.deepEqual(await store.append(` ${sampleA.summary} `, sampleA.body), sampleA);
+assert.deepEqual(await store.append(sampleB.summary, sampleB.body), sampleB);
+const customDirectory = root.entries[0];
+assert.equal(customDirectory.name, "custom-prompts");
+assert.deepEqual(customDirectory.entries.map(entry => entry.name), ["1.json", "2.json"]);
+store = createCustomPromptStore(storageForRecordTest, promptPresets);
+assert.deepEqual(await store.load(), { entries: [sampleA, sampleB], skippedCount: 0 });
+await assert.rejects(store.append(` ${sampleB.summary} `, sampleA.body), /已有同名/);
+assert.deepEqual(await store.load(), { entries: [sampleA, sampleB], skippedCount: 0 });
+
+const tenth = record(10, "第十条", "同一正文");
+const corrupt = dataFile("11.json", "{broken");
+const unknown = dataFile("12.json", JSON.stringify({ ...record(12, "未知版本", "正文"), schemaVersion: 2 }));
+const wrongId = dataFile("13.json", JSON.stringify(record(14, "错误 ID", "正文")));
+customDirectory.entries.unshift(recordFile(10, tenth.summary, tenth.body));
+customDirectory.entries.push(corrupt, unknown, wrongId, dataFile(".pending-abandoned.json", "{broken"));
+const expectedRecords = [sampleA, sampleB, tenth];
+assert.deepEqual(await store.load(), { entries: expectedRecords, skippedCount: 3 });
+assert.deepEqual(await store.load(), { entries: expectedRecords, skippedCount: 3 });
+const colliding = record(14, "另一条同时保存的记录", "已有正文");
+customDirectory.beforeMove = name => {
+  assert.equal(name, "14.json", "损坏文件也占用序号");
+  customDirectory.entries.push(recordFile(14, colliding.summary, colliding.body));
+  delete customDirectory.beforeMove;
+};
+const appended = record(15, "新记录", tenth.body);
+assert.deepEqual(await store.append(appended.summary, appended.body), appended);
+assert.deepEqual(await store.load(), { entries: [...expectedRecords, colliding, appended], skippedCount: 3 });
+assert.ok(customDirectory.entries.includes(corrupt) && customDirectory.entries.includes(unknown) && customDirectory.entries.includes(wrongId));
+assert.equal(corrupt.content, "{broken");
+assert.deepEqual(customDirectory.entries.filter(file => file.name.startsWith(".pending")).map(file => file.name), [".pending-abandoned.json"]);
+assert.equal(promptPresets[0].body, expectedPromptBody);
+assert.equal(promptPresets.length, 1);
 
 // 模拟面板接线及宿主调用顺序。Photoshop 的通道灰度与 PNG 像素另行实机比较。
 const app = { documents: [] };
@@ -182,22 +288,33 @@ const action = {
 
 const timers = new Map();
 let nextTimer = 0;
-function loadPanel(presets, navigator = {}) {
+function loadPanel(presets, navigator = {}, dataRoot = dataFolder("plugin-data")) {
   const buttons = {};
   let showPanel;
   const rows = [];
+  const listChildren = [];
   const elements = {
     status: {}, feedback: {}, "repair-preview": { style: {} }, "preview-bounds": {},
     "main-view": { style: {} }, "prompt-library-view": { style: {} },
-    "prompt-feedback": {},
-    "prompt-list": { appendChild(row) { rows.push(row); } }
+    "prompt-feedback": {}, "prompt-storage-feedback": {},
+    "prompt-list": {
+      get firstChild() { return listChildren[0]; },
+      appendChild(node) {
+        listChildren.push(node);
+        if (node.role === "button") rows.push(node);
+      },
+      removeChild(node) {
+        listChildren.splice(listChildren.indexOf(node), 1);
+        if (node.role === "button") rows.splice(rows.indexOf(node), 1);
+      }
+    }
   };
   for (const id of [
     "inspect", "create-group", "check-frame", "export-group", "change-folder", "cancel-adjustment",
     "expand-frame", "preview-rectangle", "apply-rectangle", "cancel-repair",
-    "open-prompt-library", "close-prompt-library"
+    "open-prompt-library", "close-prompt-library", "retry-prompt-load"
   ]) {
-    elements[id] = { addEventListener(type, handler) { assert.equal(type, "click"); buttons[id] = handler; } };
+    elements[id] = { style: {}, addEventListener(type, handler) { assert.equal(type, "click"); buttons[id] = handler; } };
   }
   const uxp = {
     entrypoints: { setup({ panels }) {
@@ -205,7 +322,8 @@ function loadPanel(presets, navigator = {}) {
       showPanel = panels.removalPrep.show;
       assert.equal(typeof showPanel, "function", "UXP 面板必须注册显示回调");
     } },
-    storage: { localFileSystem: {
+    storage: { formats, localFileSystem: {
+      async getDataFolder() { return dataRoot; },
       async getFolder() {
         assert.equal(modal, false);
         folderPicks++;
@@ -224,6 +342,7 @@ function loadPanel(presets, navigator = {}) {
     clearTimeout(id) { timers.delete(id); },
     require(name) {
       if (name === "./prompt-presets.js") return presets;
+      if (name === "./custom-prompt-store.js") return customPromptStore;
       if (name === "uxp") return uxp;
       assert.equal(name, "photoshop");
       return { app, core, action, constants: {
@@ -255,7 +374,7 @@ function loadPanel(presets, navigator = {}) {
       }
     }
   });
-  return { buttons, elements, rows, showPanel };
+  return { buttons, elements, rows, listChildren, showPanel };
 }
 
 const extraPreset = { id: "another-prompt", summary: "第二条测试摘要", body: "Second test prompt." };
@@ -278,9 +397,9 @@ const clipboard = {
   }
 };
 const fixturePanel = loadPanel(fixturePresets, navigatorWithClipboard);
+await fixturePanel.buttons["open-prompt-library"]();
 const [firstRow, secondRow] = fixturePanel.rows;
 const fixtureFeedback = fixturePanel.elements["prompt-feedback"];
-fixturePanel.buttons["open-prompt-library"]();
 assert.deepEqual(fixturePanel.rows.map(row => row.textContent), fixturePresets.map(entry => entry.summary));
 const promptsByRowId = new Map(fixturePresets.map(entry => [`prompt-${entry.id}`, entry]));
 assert.deepEqual(fixturePanel.rows.map(row => promptsByRowId.get(row.id)), fixturePresets);
@@ -315,18 +434,84 @@ await retriedCopy;
 assert.equal(fixtureFeedback.textContent, "已复制提示词");
 assert.ok(fixturePanel.rows.every(row => row["aria-disabled"] === "false"));
 fixturePanel.buttons["close-prompt-library"]();
-fixturePanel.buttons["open-prompt-library"]();
+await fixturePanel.buttons["open-prompt-library"]();
 assert.equal(fixtureFeedback.textContent, "");
-await firstRow.keydown("Enter", true);
-await firstRow.keydown("Escape");
-await firstRow.keydown(" ");
+await fixturePanel.rows[0].keydown("Enter", true);
+await fixturePanel.rows[0].keydown("Escape");
+await fixturePanel.rows[0].keydown(" ");
 assert.deepEqual(clipboardWrites.splice(0), [extraPreset.body, extraPreset.body, expectedPromptBody]);
 
 const noClipboardPanel = loadPanel(promptPresets);
-noClipboardPanel.buttons["open-prompt-library"]();
+await noClipboardPanel.buttons["open-prompt-library"]();
 await noClipboardPanel.rows[0].click();
 assert.equal(noClipboardPanel.elements["prompt-feedback"].textContent, "复制失败，请再点一次重试");
 assert.equal(noClipboardPanel.rows[0]["aria-disabled"], "false");
+
+const customPanel = loadPanel(promptPresets, navigatorWithClipboard, root);
+const pendingLoad = customPanel.buttons["open-prompt-library"]();
+assert.deepEqual(customPanel.rows.map(row => row.id), [`prompt-${promptPresets[0].id}`]);
+await customPanel.rows[0].click();
+await pendingLoad;
+assert.deepEqual(customPanel.listChildren.filter(node => !node.role).map(node => node.textContent), ["内置", "自定义"]);
+assert.deepEqual(customPanel.rows.map(row => row.id), [...promptPresets, ...expectedRecords, colliding, appended].map(entry => `prompt-${entry.id}`));
+assert.equal(customPanel.elements["prompt-storage-feedback"].textContent, "3 条自定义提示词未加载");
+await customPanel.rows[1].click();
+await customPanel.rows[2].keydown("Enter");
+customPanel.buttons["close-prompt-library"]();
+await customPanel.buttons["open-prompt-library"]();
+assert.equal(customPanel.rows.length, 6);
+await customPanel.rows[1].keydown(" ");
+assert.deepEqual(clipboardWrites.splice(0), [expectedPromptBody, sampleA.body, sampleB.body, sampleA.body]);
+
+const emptyPanel = loadPanel(promptPresets, navigatorWithClipboard);
+await emptyPanel.buttons["open-prompt-library"]();
+assert.deepEqual(emptyPanel.listChildren.filter(node => !node.role).map(node => node.textContent), ["内置"]);
+assert.equal(emptyPanel.elements["prompt-storage-feedback"].textContent, "");
+
+root.failRead = true;
+const unreadablePanel = loadPanel(promptPresets, navigatorWithClipboard, root);
+await unreadablePanel.buttons["open-prompt-library"]();
+assert.equal(unreadablePanel.elements["prompt-storage-feedback"].textContent, "无法读取自定义提示词");
+await unreadablePanel.rows[0].click();
+assert.deepEqual(clipboardWrites.splice(0), [expectedPromptBody]);
+root.failRead = false;
+const retryLoad = unreadablePanel.buttons["retry-prompt-load"]();
+unreadablePanel.buttons["close-prompt-library"]();
+await retryLoad;
+assert.equal(unreadablePanel.elements["main-view"].style.display, "flex");
+assert.equal(unreadablePanel.rows.length, 1);
+await unreadablePanel.buttons["open-prompt-library"]();
+assert.equal(unreadablePanel.rows.length, 6);
+assert.equal(unreadablePanel.elements["prompt-storage-feedback"].textContent, "3 条自定义提示词未加载");
+
+corrupt.content = JSON.stringify(record(11, "修复的记录", "正文"));
+unknown.content = JSON.stringify(record(12, "恢复的旧版本记录", "正文"));
+wrongId.content = JSON.stringify(record(13, "修正的 ID", "正文"));
+await unreadablePanel.buttons["retry-prompt-load"]();
+assert.equal(unreadablePanel.rows.length, 9);
+assert.equal(unreadablePanel.elements["prompt-storage-feedback"].textContent, "");
+assert.equal(unreadablePanel.elements["retry-prompt-load"].style.display, "none");
+
+const slowRoot = dataFolder("plugin-data", [dataFolder("custom-prompts", [recordFile(1, sampleA.summary, sampleA.body)])]);
+let releaseRead;
+const delayedRead = new Promise(resolve => { releaseRead = resolve; });
+let readCount = 0;
+const getEntries = slowRoot.getEntries.bind(slowRoot);
+slowRoot.getEntries = async () => {
+  readCount++;
+  await delayedRead;
+  return getEntries();
+};
+const slowPanel = loadPanel(promptPresets, navigatorWithClipboard, slowRoot);
+const firstLoad = slowPanel.buttons["open-prompt-library"]();
+slowPanel.buttons["close-prompt-library"]();
+assert.equal(slowPanel.buttons["open-prompt-library"](), firstLoad);
+releaseRead();
+await firstLoad;
+assert.equal(slowPanel.rows.length, 2);
+slowPanel.buttons["close-prompt-library"]();
+await slowPanel.buttons["open-prompt-library"]();
+assert.equal(readCount, 1);
 
 const { buttons, elements, rows, showPanel } = loadPanel(promptPresets, navigatorWithClipboard);
 const { status, feedback } = elements;
@@ -343,7 +528,7 @@ const apply = buttons["apply-rectangle"];
 const cancelRepair = buttons["cancel-repair"];
 showPanel();
 assert.match(status.textContent, /请先打开/);
-openPromptLibrary();
+await openPromptLibrary();
 assert.equal(elements["main-view"].style.display, "none");
 assert.equal(elements["prompt-library-view"].style.display, "flex");
 assert.deepEqual(rows.map(row => row.textContent), [promptPresets[0].summary]);
@@ -818,5 +1003,6 @@ assert.equal(folderPicks, folderPicksBeforeCopy);
 assert.equal(folderChoices.length, 0);
 
 console.log("通过：提示词库导航、纯文本复制、条目绑定、失败重试及连续点击（模拟宿主）");
+console.log("通过：自定义提示词按序保存与读回、正式文件冲突保护、异常记录隔离及分组重绘（模拟宿主）");
 console.log("通过：调整取景后复制提示词，返回并沿用原通道、选区、组号和目录导出（模拟宿主）");
 console.log("通过：面板接线、取景校验与修正、通知刷新、多组导出、同名保护、失败回滚及重试（模拟宿主）");

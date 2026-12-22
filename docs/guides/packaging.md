@@ -1,6 +1,6 @@
 # 打包 Photoshop 插件
 
-交付文件为一个 `.ccx`。打包者使用 Adobe UXP Developer Tool，摄影师通过 Creative Cloud 桌面应用安装。插件的全部运行文件都在 `plugin/` 下。当前版本的交付文件见 [0.1.0 安装包](../releases/v0.1.0/photoshop-removal-prep-0.1.0.ccx)。
+交付文件为一个 `.ccx`。打包者使用 Adobe UXP Developer Tool，摄影师通过 Creative Cloud 桌面应用安装。插件的全部运行文件都在 `plugin/` 下。当前版本的交付文件见 [0.1.0 安装包](../../releases/v0.1.0/photoshop-removal-prep-0.1.0.ccx)。
 
 ## 生成安装包
 
@@ -14,6 +14,6 @@
 
 1. 如已用开发工具加载相同 ID，先 **Unload**。保存正在编辑的工作；按安装器要求关闭 Photoshop，再按[安装与使用指南](usage.md)安装刚生成的 CCX。
 2. 退出开发工具，重新打开 Photoshop，从“增效工具”打开面板。用一份工作副本选取两处不同目标，连续完成两组。检查原文档通道、四张 PNG 和两个保持打开的裁剪副本。
-3. 对照[项目验收样例](specification.md)复核位深、像素尺寸、标记范围，以及导出失败后能否沿用原组重试。将实机通过项、未通过项和宿主版本写入验证记录。
-4. 在安装版面板打开提示词库，点击内置条目，再粘贴到外部纯文本编辑器。统一换行符后逐字符比对正文。建组并调整取景后，复测复制、返回、校验和导出，确认两张 PNG 与提示词中的 Image 1、Image 2 对应。[提示词库验收用例](prompt-library/specification.md#验收用例)
+3. 对照[项目验收样例](../preparation-workflow/specification.md)复核位深、像素尺寸、标记范围，以及导出失败后能否沿用原组重试。将实机通过项、未通过项和宿主版本写入验证记录。
+4. 在安装版面板打开提示词库，点击内置条目，再粘贴到外部纯文本编辑器。统一换行符后逐字符比对正文。建组并调整取景后，复测复制、返回、校验和导出，确认两张 PNG 与提示词中的 Image 1、Image 2 对应。[提示词库验收用例](../prompt-library/specification.md#验收用例)
 5. 验收通过后，发布已测试的同一份 CCX，随附版本号、SHA-256 和使用指南。安装侧只需要 CCX。[Adobe 独立安装指南](https://developer.adobe.com/uxp/guides/how-to/distribution/install/)

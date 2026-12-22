@@ -22,7 +22,9 @@
     }
     .footer sp-button { margin: 3px 8px 3px 0; }
     #prompt-library-title { display: block; flex-shrink: 0; margin: 12px 12px 0; }
-    #prompt-library-help, #prompt-feedback { flex-shrink: 0; margin: 6px 12px 0; }
+    #prompt-library-help, #prompt-feedback, #prompt-storage-feedback { flex-shrink: 0; margin: 6px 12px 0; }
+    #retry-prompt-load { display: none; }
+    .prompt-group-title { margin: 0 0 6px; font-weight: bold; }
     .prompt-entry {
       display: block;
       box-sizing: border-box;
@@ -72,8 +74,10 @@
     <sp-heading id="prompt-library-title" size="S">提示词库</sp-heading>
     <sp-body id="prompt-library-help">点击条目即可复制完整提示词</sp-body>
     <div id="prompt-list" class="content"></div>
+    <sp-body id="prompt-storage-feedback" aria-live="polite"></sp-body>
     <sp-body id="prompt-feedback" aria-live="polite"></sp-body>
     <div class="footer">
+      <sp-button id="retry-prompt-load" variant="secondary">重试</sp-button>
       <sp-button id="close-prompt-library" variant="secondary">返回</sp-button>
     </div>
   </div>
