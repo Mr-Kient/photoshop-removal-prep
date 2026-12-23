@@ -10,6 +10,25 @@ function validBody(body) {
   return typeof body === "string" && Boolean(body.trim());
 }
 
+function validatePromptDraft(summary, body, entries = []) {
+  const trimmed = typeof summary === "string" ? summary.trim() : "";
+  if (!trimmed) return { field: "summary", message: "请输入摘要" };
+  if (!validSummary(trimmed)) return { field: "summary", message: "摘要必须为单行文本" };
+  if (entries.some(entry => entry.summary === trimmed)) {
+    return { field: "summary", message: "已有同名提示词，请更换摘要" };
+  }
+  if (!validBody(body)) return { field: "body", message: "请输入提示词正文" };
+  return null;
+}
+
+function assertValidDraft(summary, body, entries) {
+  const problem = validatePromptDraft(summary, body, entries);
+  if (!problem) return;
+  const error = new Error(problem.message);
+  error.field = problem.field;
+  throw error;
+}
+
 function createCustomPromptStore(storage, presets) {
   const { localFileSystem, formats } = storage;
 
@@ -72,17 +91,13 @@ function createCustomPromptStore(storage, presets) {
   }
 
   async function append(summary, body) {
-    if (typeof summary !== "string" || !summary.trim()) throw new Error("请输入摘要");
+    assertValidDraft(summary, body);
     summary = summary.trim();
-    if (!validSummary(summary)) throw new Error("摘要必须为单行文本");
-    if (!validBody(body)) throw new Error("请输入提示词正文");
 
     let directory = await getDirectory();
     while (true) {
       const { entries, maxSequence } = await scan(directory);
-      if ([...presets, ...entries].some(entry => entry.summary === summary)) {
-        throw new Error("已有同名提示词，请更换摘要");
-      }
+      assertValidDraft(summary, body, [...presets, ...entries]);
       if (!directory) {
         directory = await getDirectory(true);
         continue;
@@ -134,4 +149,4 @@ function createCustomPromptStore(storage, presets) {
   return { load, append };
 }
 
-module.exports = { createCustomPromptStore };
+module.exports = { createCustomPromptStore, validatePromptDraft };

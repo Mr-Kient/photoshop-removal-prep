@@ -7,7 +7,7 @@
     html, body { height: 100%; margin: 0; }
     body { display: flex; flex-direction: column; overflow: hidden; }
     .panel-view { display: flex; flex-direction: column; flex: 1 1 0px; min-height: 0; }
-    #prompt-library-view { display: none; }
+    #prompt-library-view, #prompt-form-view { display: none; }
     .content { flex: 1 1 0px; min-height: 0; padding: 12px; overflow-y: auto; }
     .actions { display: flex; flex-direction: column; align-items: flex-start; }
     sp-button { margin-bottom: 6px; }
@@ -21,10 +21,11 @@
       padding: 6px 12px;
     }
     .footer sp-button { margin: 3px 8px 3px 0; }
-    #prompt-library-title { display: block; flex-shrink: 0; margin: 12px 12px 0; }
-    #prompt-library-help, #prompt-feedback, #prompt-storage-feedback { flex-shrink: 0; margin: 6px 12px 0; }
-    #retry-prompt-load { display: none; }
-    .prompt-group-title { margin: 0 0 6px; font-weight: bold; }
+    #prompt-library-title, #prompt-form-title { display: block; flex-shrink: 0; margin: 12px 12px 0; }
+    #prompt-library-help, #prompt-feedback, #prompt-storage-feedback, #prompt-saved-feedback,
+    #prompt-form-feedback { flex-shrink: 0; margin: 6px 12px 0; }
+    #retry-prompt-load, #prompt-saved-feedback, #prompt-form-feedback { display: none; }
+    .prompt-group-title { margin: 0 0 6px; font-weight: bold; color: var(--uxp-host-text-color); }
     .prompt-entry {
       display: block;
       box-sizing: border-box;
@@ -41,6 +42,17 @@
     }
     .prompt-entry:hover, .prompt-entry:focus { background-color: rgba(128, 128, 128, 0.2); }
     .prompt-entry[aria-disabled="true"] { opacity: 0.5; }
+    .prompt-field-label { display: block; margin: 0 0 4px; color: var(--uxp-host-text-color); }
+    .prompt-field { margin: 0 0 12px; }
+    .prompt-input {
+      display: block;
+      box-sizing: border-box;
+      width: 100%;
+      min-width: 0;
+    }
+    #prompt-summary { height: 56px; }
+    #prompt-body { height: 132px; }
+    .prompt-field-error { display: none; margin: 0 0 4px; }
   </style>
 </head>
 <body>
@@ -75,10 +87,33 @@
     <sp-body id="prompt-library-help">点击条目即可复制完整提示词</sp-body>
     <div id="prompt-list" class="content"></div>
     <sp-body id="prompt-storage-feedback" aria-live="polite"></sp-body>
+    <sp-body id="prompt-saved-feedback" aria-live="polite"></sp-body>
     <sp-body id="prompt-feedback" aria-live="polite"></sp-body>
     <div class="footer">
+      <sp-button id="add-prompt" variant="cta" disabled>新增提示词</sp-button>
       <sp-button id="retry-prompt-load" variant="secondary">重试</sp-button>
       <sp-button id="close-prompt-library" variant="secondary">返回</sp-button>
+    </div>
+  </div>
+  <div id="prompt-form-view" class="panel-view">
+    <sp-heading id="prompt-form-title" size="S">新增提示词</sp-heading>
+    <div class="content">
+      <div class="prompt-field">
+        <label class="prompt-field-label" for="prompt-summary">摘要</label>
+        <sp-body id="prompt-summary-error" class="prompt-field-error" aria-live="polite"></sp-body>
+        <!-- UXP 的单行控件失焦时可能截断实际值；摘要用短文本区显示完整内容，保存时校验单行。 -->
+        <sp-textarea id="prompt-summary" class="prompt-input" aria-label="摘要" aria-describedby="prompt-summary-error"></sp-textarea>
+      </div>
+      <div class="prompt-field">
+        <label class="prompt-field-label" for="prompt-body">提示词正文</label>
+        <sp-body id="prompt-body-error" class="prompt-field-error" aria-live="polite"></sp-body>
+        <sp-textarea id="prompt-body" class="prompt-input" aria-label="提示词正文" aria-describedby="prompt-body-error"></sp-textarea>
+      </div>
+    </div>
+    <sp-body id="prompt-form-feedback" aria-live="polite"></sp-body>
+    <div class="footer">
+      <sp-button id="save-prompt" variant="cta">保存</sp-button>
+      <sp-button id="cancel-prompt" variant="secondary">取消</sp-button>
     </div>
   </div>
   <script src="panel.js"></script>

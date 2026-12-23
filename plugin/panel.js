@@ -1,7 +1,7 @@
 const { action, app, constants, core } = require("photoshop");
 const { entrypoints, storage } = require("uxp");
 const promptPresets = require("./prompt-presets.js");
-const { createCustomPromptStore } = require("./custom-prompt-store.js");
+const { createCustomPromptStore, validatePromptDraft } = require("./custom-prompt-store.js");
 
 const sessions = new Map();
 const sides = ["left", "top", "right", "bottom"];
@@ -576,17 +576,41 @@ async function runAction(operation, needsGroup, progress = "") {
 const promptList = document.getElementById("prompt-list");
 const promptFeedback = document.getElementById("prompt-feedback");
 const promptStorageFeedback = document.getElementById("prompt-storage-feedback");
+const promptSavedFeedback = document.getElementById("prompt-saved-feedback");
 const retryPromptLoadButton = document.getElementById("retry-prompt-load");
+const addPromptButton = document.getElementById("add-prompt");
+const promptFormView = document.getElementById("prompt-form-view");
+const promptFormFeedback = document.getElementById("prompt-form-feedback");
+const savePromptButton = document.getElementById("save-prompt");
+const cancelPromptButton = document.getElementById("cancel-prompt");
+const promptFields = {
+  summary: {
+    input: document.getElementById("prompt-summary"),
+    feedback: document.getElementById("prompt-summary-error")
+  },
+  body: {
+    input: document.getElementById("prompt-body"),
+    feedback: document.getElementById("prompt-body-error")
+  }
+};
 const customPromptStore = createCustomPromptStore(storage, promptPresets);
 const promptRows = [];
 let copyingPrompt = false;
 let customPrompts;
 let promptLoadTask;
 let promptLoadFailed = false;
+let savingPrompt = false;
+let promptListScrollTop = 0;
+
+function setPromptMessage(element, message = "") {
+  element.textContent = message;
+  element.style.display = message ? "block" : "none";
+}
 
 async function copyPrompt(body) {
   if (copyingPrompt) return;
   copyingPrompt = true;
+  setPromptMessage(promptSavedFeedback);
   promptFeedback.textContent = "";
   for (const row of promptRows) row.setAttribute("aria-disabled", "true");
   try {
@@ -641,6 +665,7 @@ function updatePromptStorageFeedback() {
     : promptLoadFailed ? "无法读取自定义提示词"
     : skipped ? `${skipped} 条自定义提示词未加载` : "";
   retryPromptLoadButton.style.display = !promptLoadTask && (promptLoadFailed || skipped) ? "flex" : "none";
+  addPromptButton.disabled = Boolean(promptLoadTask || promptLoadFailed || !customPrompts);
 }
 
 function loadCustomPrompts() {
@@ -664,10 +689,106 @@ function showPromptLibrary(visible) {
   promptLibraryView.style.display = visible ? "flex" : "none";
   if (visible) {
     promptFeedback.textContent = "";
+    setPromptMessage(promptSavedFeedback);
     renderPromptList();
     updatePromptStorageFeedback();
     if (!customPrompts && !promptLoadFailed) return loadCustomPrompts();
   }
+}
+
+function setPromptFieldError(field, message = "") {
+  const { input, feedback } = promptFields[field];
+  input.setAttribute("aria-invalid", String(Boolean(message)));
+  if (message) input.setAttribute("invalid", "");
+  else input.removeAttribute("invalid");
+  setPromptMessage(feedback, message);
+}
+
+function clearPromptFormErrors() {
+  for (const field of Object.keys(promptFields)) setPromptFieldError(field);
+  setPromptMessage(promptFormFeedback);
+}
+
+function clearPromptDraft() {
+  for (const { input } of Object.values(promptFields)) input.value = "";
+  clearPromptFormErrors();
+}
+
+function openPromptForm() {
+  if (addPromptButton.disabled || promptLibraryView.style.display !== "flex") return;
+  promptListScrollTop = promptList.scrollTop;
+  clearPromptDraft();
+  promptLibraryView.style.display = "none";
+  promptFormView.style.display = "flex";
+  promptFields.summary.input.focus();
+}
+
+function returnFromPromptForm() {
+  clearPromptDraft();
+  promptFormView.style.display = "none";
+  promptLibraryView.style.display = "flex";
+}
+
+function cancelPromptForm() {
+  if (savingPrompt || promptFormView.style.display !== "flex") return;
+  returnFromPromptForm();
+  addPromptButton.focus();
+  promptList.scrollTop = Math.max(0, Math.min(promptListScrollTop, promptList.scrollHeight - promptList.clientHeight));
+}
+
+function setPromptSaving(saving) {
+  savingPrompt = saving;
+  for (const { input } of Object.values(promptFields)) input.disabled = saving;
+  savePromptButton.disabled = saving;
+  cancelPromptButton.disabled = saving;
+}
+
+function showPromptFieldError({ field, message }) {
+  setPromptFieldError(field, message);
+  promptFields[field].input.focus();
+}
+
+async function savePrompt() {
+  if (savingPrompt || promptFormView.style.display !== "flex") return;
+  clearPromptFormErrors();
+  const summary = promptFields.summary.input.value;
+  const body = promptFields.body.input.value;
+  const problem = validatePromptDraft(summary, body, [...promptPresets, ...customPrompts.entries]);
+  if (problem) {
+    showPromptFieldError(problem);
+    return;
+  }
+
+  setPromptSaving(true);
+  setPromptMessage(promptFormFeedback, "正在保存提示词…");
+  let record;
+  try {
+    record = await customPromptStore.append(summary, body);
+  } catch (error) {
+    setPromptSaving(false);
+    if (error?.field && promptFields[error.field]) {
+      setPromptMessage(promptFormFeedback);
+      showPromptFieldError(error);
+    } else {
+      setPromptMessage(promptFormFeedback, "保存失败，请重试");
+    }
+    return;
+  }
+  setPromptSaving(false);
+  customPrompts.entries.push(record);
+  returnFromPromptForm();
+  renderPromptList();
+  promptFeedback.textContent = "";
+  setPromptMessage(promptSavedFeedback, "已保存提示词");
+  const row = promptRows[promptRows.length - 1];
+  // UXP 的首个动画帧仍可能使用重绘前的布局，等待列表完成布局再定位。
+  setTimeout(() => {
+    if (promptLibraryView.style.display !== "flex" || !promptRows.includes(row) ||
+        !promptSavedFeedback.textContent) return;
+    row.focus();
+    const rowTop = promptList.scrollTop + row.getBoundingClientRect().top - promptList.getBoundingClientRect().top;
+    promptList.scrollTop = Math.max(0, Math.min(rowTop, promptList.scrollHeight - promptList.clientHeight));
+  }, 150);
 }
 
 entrypoints.setup({
@@ -678,6 +799,12 @@ entrypoints.setup({
 document.getElementById("open-prompt-library").addEventListener("click", () => showPromptLibrary(true));
 document.getElementById("close-prompt-library").addEventListener("click", () => showPromptLibrary(false));
 retryPromptLoadButton.addEventListener("click", loadCustomPrompts);
+addPromptButton.addEventListener("click", openPromptForm);
+savePromptButton.addEventListener("click", savePrompt);
+cancelPromptButton.addEventListener("click", cancelPromptForm);
+for (const [field, { input }] of Object.entries(promptFields)) {
+  input.addEventListener("input", () => setPromptFieldError(field));
+}
 inspectButton.addEventListener("click", () => refreshPanel(""));
 createButton.addEventListener("click", () => runAction(createGroup, false));
 checkButton.addEventListener("click", () => runAction(checkFrame, true));

@@ -288,16 +288,30 @@ const action = {
 
 const timers = new Map();
 let nextTimer = 0;
+function flushTimers() {
+  for (const [id, callback] of timers) {
+    timers.delete(id);
+    callback();
+  }
+}
 function loadPanel(presets, navigator = {}, dataRoot = dataFolder("plugin-data")) {
   const buttons = {};
   let showPanel;
+  let focusedId;
   const rows = [];
   const listChildren = [];
   const elements = {
     status: {}, feedback: {}, "repair-preview": { style: {} }, "preview-bounds": {},
     "main-view": { style: {} }, "prompt-library-view": { style: {} },
     "prompt-feedback": {}, "prompt-storage-feedback": {},
+    "prompt-form-view": { style: {} }, "prompt-form-feedback": { style: {} },
+    "prompt-saved-feedback": { style: {} },
+    "prompt-summary-error": { style: {} }, "prompt-body-error": { style: {} },
     "prompt-list": {
+      scrollTop: 0,
+      clientHeight: 120,
+      get scrollHeight() { return listChildren.length * 40; },
+      getBoundingClientRect() { return { top: 0 }; },
       get firstChild() { return listChildren[0]; },
       appendChild(node) {
         listChildren.push(node);
@@ -312,9 +326,24 @@ function loadPanel(presets, navigator = {}, dataRoot = dataFolder("plugin-data")
   for (const id of [
     "inspect", "create-group", "check-frame", "export-group", "change-folder", "cancel-adjustment",
     "expand-frame", "preview-rectangle", "apply-rectangle", "cancel-repair",
-    "open-prompt-library", "close-prompt-library", "retry-prompt-load"
+    "open-prompt-library", "close-prompt-library", "retry-prompt-load", "add-prompt", "save-prompt", "cancel-prompt"
   ]) {
-    elements[id] = { style: {}, addEventListener(type, handler) { assert.equal(type, "click"); buttons[id] = handler; } };
+    elements[id] = {
+      style: {},
+      focus() { focusedId = id; },
+      addEventListener(type, handler) { assert.equal(type, "click"); buttons[id] = handler; }
+    };
+  }
+  for (const id of ["prompt-summary", "prompt-body"]) {
+    let onInput;
+    elements[id] = {
+      value: "", disabled: false,
+      focus() { focusedId = id; },
+      setAttribute(name, value) { this[name] = value; },
+      removeAttribute(name) { delete this[name]; },
+      addEventListener(type, handler) { assert.equal(type, "input"); onInput = handler; },
+      enter(value) { this.value = value; onInput(); }
+    };
   }
   const uxp = {
     entrypoints: { setup({ panels }) {
@@ -362,6 +391,10 @@ function loadPanel(presets, navigator = {}, dataRoot = dataFolder("plugin-data")
         const handlers = {};
         return {
           setAttribute(name, value) { this[name] = value; },
+          focus() { focusedId = this.id; },
+          getBoundingClientRect() {
+            return { top: listChildren.indexOf(this) * 40 - elements["prompt-list"].scrollTop };
+          },
           addEventListener(type, handler) { handlers[type] = handler; },
           click() { return handlers.click(); },
           keydown(key, repeat = false) {
@@ -374,7 +407,7 @@ function loadPanel(presets, navigator = {}, dataRoot = dataFolder("plugin-data")
       }
     }
   });
-  return { buttons, elements, rows, listChildren, showPanel };
+  return { buttons, elements, rows, listChildren, showPanel, get focusedId() { return focusedId; } };
 }
 
 const extraPreset = { id: "another-prompt", summary: "第二条测试摘要", body: "Second test prompt." };
@@ -449,9 +482,11 @@ assert.equal(noClipboardPanel.rows[0]["aria-disabled"], "false");
 
 const customPanel = loadPanel(promptPresets, navigatorWithClipboard, root);
 const pendingLoad = customPanel.buttons["open-prompt-library"]();
+assert.equal(customPanel.elements["add-prompt"].disabled, true);
 assert.deepEqual(customPanel.rows.map(row => row.id), [`prompt-${promptPresets[0].id}`]);
 await customPanel.rows[0].click();
 await pendingLoad;
+assert.equal(customPanel.elements["add-prompt"].disabled, false);
 assert.deepEqual(customPanel.listChildren.filter(node => !node.role).map(node => node.textContent), ["内置", "自定义"]);
 assert.deepEqual(customPanel.rows.map(row => row.id), [...promptPresets, ...expectedRecords, colliding, appended].map(entry => `prompt-${entry.id}`));
 assert.equal(customPanel.elements["prompt-storage-feedback"].textContent, "3 条自定义提示词未加载");
@@ -472,6 +507,9 @@ root.failRead = true;
 const unreadablePanel = loadPanel(promptPresets, navigatorWithClipboard, root);
 await unreadablePanel.buttons["open-prompt-library"]();
 assert.equal(unreadablePanel.elements["prompt-storage-feedback"].textContent, "无法读取自定义提示词");
+assert.equal(unreadablePanel.elements["add-prompt"].disabled, true);
+unreadablePanel.buttons["add-prompt"]();
+assert.notEqual(unreadablePanel.elements["prompt-form-view"].style.display, "flex");
 await unreadablePanel.rows[0].click();
 assert.deepEqual(clipboardWrites.splice(0), [expectedPromptBody]);
 root.failRead = false;
@@ -483,6 +521,7 @@ assert.equal(unreadablePanel.rows.length, 1);
 await unreadablePanel.buttons["open-prompt-library"]();
 assert.equal(unreadablePanel.rows.length, 6);
 assert.equal(unreadablePanel.elements["prompt-storage-feedback"].textContent, "3 条自定义提示词未加载");
+assert.equal(unreadablePanel.elements["add-prompt"].disabled, false);
 
 corrupt.content = JSON.stringify(record(11, "修复的记录", "正文"));
 unknown.content = JSON.stringify(record(12, "恢复的旧版本记录", "正文"));
@@ -512,6 +551,130 @@ assert.equal(slowPanel.rows.length, 2);
 slowPanel.buttons["close-prompt-library"]();
 await slowPanel.buttons["open-prompt-library"]();
 assert.equal(readCount, 1);
+
+// 阶段二：在没有活动文档时通过表单新增、取消、校验和复制。
+const formRoot = dataFolder("plugin-data");
+const formPanel = loadPanel(promptPresets, navigatorWithClipboard, formRoot);
+const formButtons = formPanel.buttons;
+const formElements = formPanel.elements;
+const summaryInput = formElements["prompt-summary"];
+const bodyInput = formElements["prompt-body"];
+const summaryError = formElements["prompt-summary-error"];
+const bodyError = formElements["prompt-body-error"];
+await formButtons["open-prompt-library"]();
+assert.equal(formElements["add-prompt"].disabled, false);
+assert.deepEqual(formRoot.entries, []);
+const accessesBeforeSave = clipboardAccesses;
+formButtons["add-prompt"]();
+assert.equal(formElements["main-view"].style.display, "none");
+assert.equal(formElements["prompt-library-view"].style.display, "none");
+assert.equal(formElements["prompt-form-view"].style.display, "flex");
+assert.equal(formPanel.focusedId, "prompt-summary");
+assert.equal(summaryInput.value, "");
+assert.equal(bodyInput.value, "");
+
+summaryInput.enter("   ");
+bodyInput.enter("\n \t");
+await formButtons["save-prompt"]();
+assert.equal(summaryError.textContent, "请输入摘要");
+assert.equal(bodyError.textContent, "");
+assert.equal(formPanel.focusedId, "prompt-summary");
+assert.equal(summaryInput.value, "   ");
+assert.equal(bodyInput.value, "\n \t");
+summaryInput.enter("第一行\n第二行");
+await formButtons["save-prompt"]();
+assert.equal(summaryError.textContent, "摘要必须为单行文本");
+assert.equal(formPanel.focusedId, "prompt-summary");
+assert.equal(summaryInput.value, "第一行\n第二行");
+assert.equal(bodyInput.value, "\n \t");
+summaryInput.enter(` ${sampleA.summary} `);
+assert.equal(summaryError.textContent, "");
+await formButtons["save-prompt"]();
+assert.equal(bodyError.textContent, "请输入提示词正文");
+assert.equal(formPanel.focusedId, "prompt-body");
+assert.deepEqual(formRoot.entries, []);
+
+bodyInput.enter(sampleA.body);
+const savingA = formButtons["save-prompt"]();
+assert.equal(formElements["prompt-form-feedback"].textContent, "正在保存提示词…");
+assert.ok([summaryInput, bodyInput, formElements["save-prompt"], formElements["cancel-prompt"]].every(control => control.disabled));
+await savingA;
+flushTimers();
+assert.equal(formElements["prompt-form-view"].style.display, "none");
+assert.equal(formElements["prompt-library-view"].style.display, "flex");
+assert.equal(formElements["prompt-saved-feedback"].textContent, "已保存提示词");
+assert.deepEqual(formPanel.rows.map(row => row.id), [...promptPresets, sampleA].map(entry => `prompt-${entry.id}`));
+assert.equal(formPanel.focusedId, `prompt-${sampleA.id}`);
+assert.equal(formElements["prompt-list"].scrollTop, formElements["prompt-list"].scrollHeight - formElements["prompt-list"].clientHeight);
+assert.equal(summaryInput.value, "");
+assert.equal(bodyInput.value, "");
+
+formElements["prompt-list"].scrollTop = 30;
+formButtons["add-prompt"]();
+summaryInput.enter(` ${sampleA.summary} `);
+bodyInput.enter(sampleB.body);
+await formButtons["save-prompt"]();
+flushTimers();
+assert.equal(summaryError.textContent, "已有同名提示词，请更换摘要");
+assert.equal(formPanel.focusedId, "prompt-summary");
+assert.equal(summaryInput.value, ` ${sampleA.summary} `);
+assert.equal(bodyInput.value, sampleB.body);
+summaryInput.enter(promptPresets[0].summary);
+await formButtons["save-prompt"]();
+assert.equal(summaryError.textContent, "已有同名提示词，请更换摘要");
+summaryInput.enter("尚未保存的草稿");
+formButtons["cancel-prompt"]();
+assert.equal(formElements["prompt-form-view"].style.display, "none");
+assert.equal(formElements["prompt-list"].scrollTop, 30);
+assert.equal(formPanel.rows.length, 2);
+formButtons["add-prompt"]();
+assert.equal(summaryInput.value, "");
+assert.equal(bodyInput.value, "");
+
+summaryInput.enter(sampleB.summary);
+bodyInput.enter(sampleB.body);
+await formButtons["save-prompt"]();
+assert.equal(formElements["prompt-saved-feedback"].textContent, "已保存提示词");
+assert.deepEqual(formPanel.rows.map(row => row.textContent), [...promptPresets, sampleA, sampleB].map(entry => entry.summary));
+assert.equal(clipboardAccesses, accessesBeforeSave, "进入、校验、保存和取消均不得访问剪贴板");
+assert.deepEqual(clipboardWrites, []);
+await formPanel.rows[2].click();
+await formPanel.rows[0].keydown("Enter");
+await formPanel.rows[1].keydown(" ");
+assert.deepEqual(clipboardWrites.splice(0), [sampleB.body, expectedPromptBody, sampleA.body]);
+
+formButtons["close-prompt-library"]();
+const reopenedFormPanel = loadPanel(promptPresets, navigatorWithClipboard, formRoot);
+await reopenedFormPanel.buttons["open-prompt-library"]();
+assert.deepEqual(reopenedFormPanel.rows.map(row => row.textContent), [...promptPresets, sampleA, sampleB].map(entry => entry.summary));
+await reopenedFormPanel.rows[1].click();
+await reopenedFormPanel.rows[2].click();
+assert.deepEqual(clipboardWrites.splice(0), [sampleA.body, sampleB.body]);
+reopenedFormPanel.buttons["close-prompt-library"]();
+await reopenedFormPanel.buttons["open-prompt-library"]();
+assert.equal(reopenedFormPanel.rows.length, 3);
+
+const dozen = Array.from({ length: 12 }, (_, index) => record(index + 1, `记录 ${index + 1}`, sampleB.body));
+const longRoot = dataFolder("plugin-data", [dataFolder("custom-prompts",
+  dozen.slice().reverse().map((entry, index) => recordFile(12 - index, entry.summary, entry.body)))]);
+const longPanel = loadPanel(promptPresets, navigatorWithClipboard, longRoot);
+await longPanel.buttons["open-prompt-library"]();
+assert.deepEqual(longPanel.rows.map(row => row.textContent), [...promptPresets, ...dozen].map(entry => entry.summary));
+const longSummary = "<保留原始纹理>".repeat(12);
+const longBody = `  ${sampleA.body.repeat(20)}\n  ${sampleB.body}\n `;
+longPanel.buttons["add-prompt"]();
+longPanel.elements["prompt-summary"].enter(longSummary);
+longPanel.elements["prompt-body"].enter(longBody);
+await longPanel.buttons["save-prompt"]();
+flushTimers();
+assert.equal(longPanel.rows.length, 14);
+assert.equal(longPanel.rows[13].textContent, longSummary);
+assert.equal(longPanel.focusedId, "prompt-custom-13");
+assert.equal(longPanel.elements["prompt-list"].scrollTop, longPanel.elements["prompt-list"].scrollHeight - longPanel.elements["prompt-list"].clientHeight);
+await longPanel.rows[13].click();
+assert.deepEqual(clipboardWrites.splice(0), [longBody]);
+longPanel.buttons["close-prompt-library"]();
+assert.equal(longPanel.elements["main-view"].style.display, "flex");
 
 const { buttons, elements, rows, showPanel } = loadPanel(promptPresets, navigatorWithClipboard);
 const { status, feedback } = elements;
@@ -1004,5 +1167,6 @@ assert.equal(folderChoices.length, 0);
 
 console.log("通过：提示词库导航、纯文本复制、条目绑定、失败重试及连续点击（模拟宿主）");
 console.log("通过：自定义提示词按序保存与读回、正式文件冲突保护、异常记录隔离及分组重绘（模拟宿主）");
+console.log("通过：新增表单、校验、取消、保存后定位、逐项复制与重载读取（模拟宿主）");
 console.log("通过：调整取景后复制提示词，返回并沿用原通道、选区、组号和目录导出（模拟宿主）");
 console.log("通过：面板接线、取景校验与修正、通知刷新、多组导出、同名保护、失败回滚及重试（模拟宿主）");
