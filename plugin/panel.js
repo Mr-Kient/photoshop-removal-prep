@@ -600,6 +600,7 @@ let customPrompts;
 let promptLoadTask;
 let promptLoadFailed = false;
 let savingPrompt = false;
+let promptSaveNeedsReload = false;
 let promptListScrollTop = 0;
 
 function setPromptMessage(element, message = "") {
@@ -729,10 +730,15 @@ function returnFromPromptForm() {
   promptLibraryView.style.display = "flex";
 }
 
-function cancelPromptForm() {
+async function cancelPromptForm() {
   if (savingPrompt || promptFormView.style.display !== "flex") return;
   returnFromPromptForm();
   addPromptButton.focus();
+  if (promptSaveNeedsReload) {
+    promptSaveNeedsReload = false;
+    await loadCustomPrompts();
+    if (promptLibraryView.style.display !== "flex") return;
+  }
   promptList.scrollTop = Math.max(0, Math.min(promptListScrollTop, promptList.scrollHeight - promptList.clientHeight));
 }
 
@@ -765,22 +771,34 @@ async function savePrompt() {
   try {
     record = await customPromptStore.append(summary, body);
   } catch (error) {
+    promptSaveNeedsReload = true;
     setPromptSaving(false);
     if (error?.field && promptFields[error.field]) {
       setPromptMessage(promptFormFeedback);
       showPromptFieldError(error);
     } else {
-      setPromptMessage(promptFormFeedback, "保存失败，请重试");
+      setPromptMessage(promptFormFeedback, error?.publicationUnconfirmed ? error.message : "保存失败，请重试");
     }
     return;
   }
+  if (promptSaveNeedsReload) {
+    promptSaveNeedsReload = false;
+    // 失败期间可能已经发布了记录；重新读取以恢复完整列表和警告状态。
+    await loadCustomPrompts();
+  }
+  if (!customPrompts.entries.some(entry => entry.id === record.id)) {
+    // 即使重新读取失败，也保留本次已经核实的记录。
+    customPrompts.entries.push(record);
+    customPrompts.entries.sort((a, b) => a.id.length - b.id.length || a.id.localeCompare(b.id));
+  }
   setPromptSaving(false);
-  customPrompts.entries.push(record);
   returnFromPromptForm();
   renderPromptList();
+  updatePromptStorageFeedback();
   promptFeedback.textContent = "";
   setPromptMessage(promptSavedFeedback, "已保存提示词");
-  const row = promptRows[promptRows.length - 1];
+  const row = promptRows.find(row => row.id === `prompt-${record.id}`);
+  if (!row) return;
   // UXP 的首个动画帧仍可能使用重绘前的布局，等待列表完成布局再定位。
   setTimeout(() => {
     if (promptLibraryView.style.display !== "flex" || !promptRows.includes(row) ||

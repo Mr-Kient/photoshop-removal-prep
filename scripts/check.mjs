@@ -44,10 +44,11 @@ function dataFolder(name, entries = []) {
       assert.equal(overwrite, false);
       assert.ok(!entries.some(entry => entry.name === name));
       const file = dataFile(name);
+      entries.push(file);
       file.write = async (content, { format }) => {
         assert.equal(format, formats.utf8);
+        await this.beforeWrite?.(file, content);
         file.content = content;
-        entries.push(file);
       };
       file.moveTo = async (destination, options) => {
         assert.equal(destination, this);
@@ -55,8 +56,12 @@ function dataFolder(name, entries = []) {
         this.beforeMove?.(options.newName);
         if (entries.some(entry => entry.name === options.newName)) throw new Error("目标已存在");
         file.name = options.newName;
+        this.afterMove?.(file);
       };
-      file.delete = async () => { entries.splice(entries.indexOf(file), 1); };
+      file.delete = async () => {
+        assert.ok(entries.includes(file));
+        entries.splice(entries.indexOf(file), 1);
+      };
       return file;
     }
   };
@@ -67,6 +72,7 @@ function dataFile(name, content) {
     name, content, isFile: true,
     async read({ format }) {
       assert.equal(format, formats.utf8);
+      if (this.failRead) throw new Error("文件不可读");
       return this.content;
     }
   };
@@ -130,6 +136,103 @@ assert.equal(corrupt.content, "{broken");
 assert.deepEqual(customDirectory.entries.filter(file => file.name.startsWith(".pending")).map(file => file.name), [".pending-abandoned.json"]);
 assert.equal(promptPresets[0].body, expectedPromptBody);
 assert.equal(promptPresets.length, 1);
+
+// 阶段三：在真实存储模块的写入、读回和发布边界注入异常。
+function promptRecoveryFixture() {
+  const original = recordFile(1, sampleA.summary, sampleA.body);
+  const directory = dataFolder("custom-prompts", [original]);
+  const root = dataFolder("plugin-data", [directory]);
+  const storage = dataStorage(root);
+  return { original, directory, root, storage, store: createCustomPromptStore(storage, promptPresets) };
+}
+
+async function assertRecovered({ original, directory, storage }) {
+  assert.equal(directory.entries[0], original);
+  assert.equal(original.content, JSON.stringify(sampleA));
+  assert.deepEqual(directory.entries.map(file => file.name), ["1.json", "2.json"]);
+  assert.deepEqual(await createCustomPromptStore(storage, promptPresets).load(), {
+    entries: [sampleA, sampleB], skippedCount: 0
+  });
+}
+
+for (const interruption of ["write", "read-back", "before-move"]) {
+  const fixture = promptRecoveryFixture();
+  const { directory, store } = fixture;
+  if (interruption === "write") {
+    directory.beforeWrite = file => {
+      file.content = "{partial";
+      throw new Error("写入中断");
+    };
+  } else if (interruption === "read-back") {
+    directory.beforeWrite = file => { file.failRead = true; };
+  } else {
+    directory.beforeMove = () => { throw new Error("发布前中断"); };
+  }
+  await assert.rejects(store.append(sampleB.summary, sampleB.body));
+  assert.deepEqual(directory.entries.map(file => file.name), ["1.json"], "确定失败后清理待提交文件");
+  assert.deepEqual(await store.load(), { entries: [sampleA], skippedCount: 0 });
+  delete directory.beforeWrite;
+  delete directory.beforeMove;
+  assert.deepEqual(await store.append(sampleB.summary, sampleB.body), sampleB);
+  await assertRecovered(fixture);
+}
+
+{
+  const fixture = promptRecoveryFixture();
+  fixture.directory.afterMove = () => { throw new Error("发布成功响应丢失"); };
+  assert.deepEqual(await fixture.store.append(sampleB.summary, sampleB.body), sampleB);
+  await assertRecovered(fixture);
+}
+
+{
+  const fixture = promptRecoveryFixture();
+  const { directory, store } = fixture;
+  directory.beforeMove = () => {
+    directory.failRead = true;
+    throw new Error("发布前中断，目录暂时不可读");
+  };
+  await assert.rejects(store.append(sampleB.summary, sampleB.body));
+  const pending = directory.entries.find(file => file.name.startsWith(".pending-"));
+  assert.ok(pending, "结果不明确时保留待提交文件");
+  await assert.rejects(store.append(sampleB.summary, sampleB.body));
+  assert.deepEqual(directory.entries, [fixture.original, pending]);
+  delete directory.beforeMove;
+  directory.failRead = false;
+  assert.deepEqual(await store.load(), { entries: [sampleA], skippedCount: 0 });
+  assert.deepEqual(await store.append(sampleB.summary, sampleB.body), sampleB);
+  await assertRecovered(fixture);
+}
+
+for (const unavailable of ["directory", "target"]) {
+  const fixture = promptRecoveryFixture();
+  const { directory, store } = fixture;
+  directory.afterMove = file => {
+    (unavailable === "directory" ? directory : file).failRead = true;
+    throw new Error("已经发布，无法核实结果");
+  };
+  await assert.rejects(store.append(sampleB.summary, sampleB.body));
+  assert.deepEqual(directory.entries.map(file => file.name), ["1.json", "2.json"]);
+  const published = directory.entries[1];
+  delete directory.afterMove;
+  await assert.rejects(store.append(sampleB.summary, sampleB.body), "结果仍无法确认时禁止再次发布");
+  assert.deepEqual(directory.entries, [fixture.original, published]);
+  directory.failRead = false;
+  published.failRead = false;
+  assert.deepEqual(await store.append(` ${sampleB.summary} `, sampleB.body), sampleB);
+  assert.equal(directory.entries[1], published, "恢复时使用已发布记录");
+  await assertRecovered(fixture);
+}
+
+{
+  const fixture = promptRecoveryFixture();
+  const sampleC = record(3, "第三套提示词", sampleA.body);
+  assert.deepEqual(await Promise.all([
+    fixture.store.append(sampleB.summary, sampleB.body),
+    fixture.store.append(sampleC.summary, sampleC.body)
+  ]), [sampleB, sampleC]);
+  assert.deepEqual(await fixture.store.load(), { entries: [sampleA, sampleB, sampleC], skippedCount: 0 });
+  assert.deepEqual(fixture.directory.entries.map(file => file.name), ["1.json", "2.json", "3.json"]);
+}
 
 // 模拟面板接线及宿主调用顺序。Photoshop 的通道灰度与 PNG 像素另行实机比较。
 const app = { documents: [] };
@@ -331,7 +434,11 @@ function loadPanel(presets, navigator = {}, dataRoot = dataFolder("plugin-data")
     elements[id] = {
       style: {},
       focus() { focusedId = id; },
-      addEventListener(type, handler) { assert.equal(type, "click"); buttons[id] = handler; }
+      addEventListener(type, handler) {
+        assert.equal(type, "click");
+        assert.equal(buttons[id], undefined, `${id} 不应重复绑定点击事件`);
+        buttons[id] = handler;
+      }
     };
   }
   for (const id of ["prompt-summary", "prompt-body"]) {
@@ -341,7 +448,11 @@ function loadPanel(presets, navigator = {}, dataRoot = dataFolder("plugin-data")
       focus() { focusedId = id; },
       setAttribute(name, value) { this[name] = value; },
       removeAttribute(name) { delete this[name]; },
-      addEventListener(type, handler) { assert.equal(type, "input"); onInput = handler; },
+      addEventListener(type, handler) {
+        assert.equal(type, "input");
+        assert.equal(onInput, undefined, `${id} 不应重复绑定输入事件`);
+        onInput = handler;
+      },
       enter(value) { this.value = value; onInput(); }
     };
   }
@@ -395,7 +506,10 @@ function loadPanel(presets, navigator = {}, dataRoot = dataFolder("plugin-data")
           getBoundingClientRect() {
             return { top: listChildren.indexOf(this) * 40 - elements["prompt-list"].scrollTop };
           },
-          addEventListener(type, handler) { handlers[type] = handler; },
+          addEventListener(type, handler) {
+            assert.equal(handlers[type], undefined, `提示词行不应重复绑定 ${type} 事件`);
+            handlers[type] = handler;
+          },
           click() { return handlers.click(); },
           keydown(key, repeat = false) {
             let prevented = false;
@@ -508,11 +622,18 @@ const unreadablePanel = loadPanel(promptPresets, navigatorWithClipboard, root);
 await unreadablePanel.buttons["open-prompt-library"]();
 assert.equal(unreadablePanel.elements["prompt-storage-feedback"].textContent, "无法读取自定义提示词");
 assert.equal(unreadablePanel.elements["add-prompt"].disabled, true);
+assert.equal(unreadablePanel.elements["retry-prompt-load"].style.display, "flex");
 unreadablePanel.buttons["add-prompt"]();
 assert.notEqual(unreadablePanel.elements["prompt-form-view"].style.display, "flex");
 await unreadablePanel.rows[0].click();
 assert.deepEqual(clipboardWrites.splice(0), [expectedPromptBody]);
 root.failRead = false;
+customDirectory.failRead = true;
+await unreadablePanel.buttons["retry-prompt-load"]();
+assert.equal(unreadablePanel.elements["prompt-storage-feedback"].textContent, "无法读取自定义提示词");
+assert.equal(unreadablePanel.elements["add-prompt"].disabled, true);
+assert.equal(unreadablePanel.rows.length, 1);
+customDirectory.failRead = false;
 const retryLoad = unreadablePanel.buttons["retry-prompt-load"]();
 unreadablePanel.buttons["close-prompt-library"]();
 await retryLoad;
@@ -522,14 +643,52 @@ await unreadablePanel.buttons["open-prompt-library"]();
 assert.equal(unreadablePanel.rows.length, 6);
 assert.equal(unreadablePanel.elements["prompt-storage-feedback"].textContent, "3 条自定义提示词未加载");
 assert.equal(unreadablePanel.elements["add-prompt"].disabled, false);
+const healthyRecords = [...promptPresets, ...expectedRecords, colliding, appended];
+for (let attempt = 0; attempt < 3; attempt++) {
+  await unreadablePanel.buttons["retry-prompt-load"]();
+  assert.deepEqual(unreadablePanel.rows.map(row => row.id), healthyRecords.map(entry => `prompt-${entry.id}`));
+  await unreadablePanel.rows[1].click();
+  assert.deepEqual(clipboardWrites.splice(0), [sampleA.body]);
+}
+assert.equal(corrupt.content, "{broken");
+assert.equal(JSON.parse(unknown.content).schemaVersion, 2);
+assert.equal(JSON.parse(wrongId.content).id, "custom-14");
+assert.ok([corrupt, unknown, wrongId].every(file => customDirectory.entries.includes(file)));
 
-corrupt.content = JSON.stringify(record(11, "修复的记录", "正文"));
-unknown.content = JSON.stringify(record(12, "恢复的旧版本记录", "正文"));
-wrongId.content = JSON.stringify(record(13, "修正的 ID", "正文"));
+const repairedRecords = [record(11, "修复的记录", "正文 11"), record(12, "恢复的旧版本记录", "正文 12"),
+  record(13, "修正的 ID", "正文 13")];
+[corrupt, unknown, wrongId].forEach((file, index) => { file.content = JSON.stringify(repairedRecords[index]); });
+
+// 复制尚未结束时重试读取并重绘，新的行也必须遵守同一复制锁。
+clipboardWrite = new Promise(resolve => { finishWrite = resolve; });
+const copyDuringReload = unreadablePanel.rows[0].click();
 await unreadablePanel.buttons["retry-prompt-load"]();
-assert.equal(unreadablePanel.rows.length, 9);
+const repairedLibrary = [...promptPresets, ...expectedRecords, ...repairedRecords, colliding, appended];
+assert.deepEqual(unreadablePanel.rows.map(row => row.id), repairedLibrary.map(entry => `prompt-${entry.id}`));
 assert.equal(unreadablePanel.elements["prompt-storage-feedback"].textContent, "");
 assert.equal(unreadablePanel.elements["retry-prompt-load"].style.display, "none");
+assert.ok(unreadablePanel.rows.every(row => row["aria-disabled"] === "true"));
+unreadablePanel.buttons["close-prompt-library"]();
+await unreadablePanel.buttons["open-prompt-library"]();
+await unreadablePanel.rows[1].click();
+await unreadablePanel.rows[2].keydown("Enter");
+assert.deepEqual(clipboardWrites.splice(0), [expectedPromptBody]);
+finishWrite();
+await copyDuringReload;
+assert.ok(unreadablePanel.rows.every(row => row["aria-disabled"] === "false"));
+for (let attempt = 0; attempt < 3; attempt++) {
+  unreadablePanel.buttons["close-prompt-library"]();
+  await unreadablePanel.buttons["open-prompt-library"]();
+  assert.deepEqual(unreadablePanel.rows.map(row => row.id), repairedLibrary.map(entry => `prompt-${entry.id}`));
+  for (const [index, row] of unreadablePanel.rows.entries()) {
+    await row.click();
+    await row.keydown("Enter");
+    await row.keydown(" ");
+    await row.keydown("Enter", true);
+    await row.keydown("Escape");
+    assert.deepEqual(clipboardWrites.splice(0), Array(3).fill(repairedLibrary[index].body));
+  }
+}
 
 const slowRoot = dataFolder("plugin-data", [dataFolder("custom-prompts", [recordFile(1, sampleA.summary, sampleA.body)])]);
 let releaseRead;
@@ -675,6 +834,211 @@ await longPanel.rows[13].click();
 assert.deepEqual(clipboardWrites.splice(0), [longBody]);
 longPanel.buttons["close-prompt-library"]();
 assert.equal(longPanel.elements["main-view"].style.display, "flex");
+
+// C6：通过真实表单事件验证延迟、确定失败和发布结果不明确后的恢复。
+const recoverySummary = ` ${sampleB.summary} `;
+async function openRecoveryForm(fixture) {
+  const panel = loadPanel(promptPresets, navigatorWithClipboard, fixture.root);
+  await panel.buttons["open-prompt-library"]();
+  panel.buttons["add-prompt"]();
+  panel.elements["prompt-summary"].enter(recoverySummary);
+  panel.elements["prompt-body"].enter(sampleB.body);
+  return panel;
+}
+
+function assertRetainedDraft(panel, message) {
+  const { elements } = panel;
+  assert.equal(elements["prompt-form-view"].style.display, "flex");
+  assert.equal(elements["prompt-summary"].value, recoverySummary);
+  assert.equal(elements["prompt-body"].value, sampleB.body);
+  assert.equal(elements["prompt-form-feedback"].textContent, message);
+  assert.ok(["prompt-summary", "prompt-body", "save-prompt", "cancel-prompt"].every(id => !elements[id].disabled));
+}
+
+async function assertRecoveryPanelSaved(panel, fixture) {
+  flushTimers();
+  assert.equal(panel.elements["prompt-form-view"].style.display, "none");
+  assert.equal(panel.elements["prompt-library-view"].style.display, "flex");
+  assert.equal(panel.elements["prompt-saved-feedback"].textContent, "已保存提示词");
+  assert.equal(panel.elements["prompt-summary"].value, "");
+  assert.equal(panel.elements["prompt-body"].value, "");
+  assert.equal(panel.focusedId, "prompt-custom-2");
+  await assertRecovered(fixture);
+  assert.deepEqual(panel.rows.map(row => row.id), [...promptPresets, sampleA, sampleB].map(entry => `prompt-${entry.id}`));
+  const reloaded = loadPanel(promptPresets, navigatorWithClipboard, fixture.root);
+  await reloaded.buttons["open-prompt-library"]();
+  assert.deepEqual(reloaded.rows.map(row => row.id), panel.rows.map(row => row.id));
+  await reloaded.rows[1].click();
+  await reloaded.rows[2].keydown("Enter");
+  assert.deepEqual(clipboardWrites.splice(0), [sampleA.body, sampleB.body]);
+}
+
+{
+  const fixture = promptRecoveryFixture();
+  const panel = await openRecoveryForm(fixture);
+  const { directory } = fixture;
+  const previousClipboardAccesses = clipboardAccesses;
+  let writes = 0;
+  let startWrite;
+  let releaseWrite;
+  const writeStarted = new Promise(resolve => { startWrite = resolve; });
+  const writeDelay = new Promise(resolve => { releaseWrite = resolve; });
+  directory.beforeWrite = async file => {
+    writes++;
+    startWrite();
+    await writeDelay;
+    file.content = "{partial";
+    throw new Error("写入中断");
+  };
+  const firstSave = panel.buttons["save-prompt"]();
+  await writeStarted;
+  const duplicates = [panel.buttons["save-prompt"](), panel.buttons["save-prompt"]()];
+  await panel.buttons["cancel-prompt"]();
+  assert.equal(panel.elements["prompt-form-view"].style.display, "flex");
+  assert.equal(panel.elements["prompt-form-feedback"].textContent, "正在保存提示词…");
+  assert.ok(["prompt-summary", "prompt-body", "save-prompt", "cancel-prompt"].every(id => panel.elements[id].disabled));
+  assert.equal(writes, 1);
+  assert.equal(directory.entries.length, 2);
+  releaseWrite();
+  await Promise.all([firstSave, ...duplicates]);
+  assert.equal(writes, 1);
+  assertRetainedDraft(panel, "保存失败，请重试");
+  assert.deepEqual(await fixture.store.load(), { entries: [sampleA], skippedCount: 0 });
+  assert.deepEqual(directory.entries, [fixture.original]);
+
+  // 再次尝试时模拟成功的慢写入，同样只允许一次发布。
+  const retryStarted = new Promise(resolve => { startWrite = resolve; });
+  const retryDelay = new Promise(resolve => { releaseWrite = resolve; });
+  let publications = 0;
+  directory.beforeWrite = async () => { writes++; startWrite(); await retryDelay; };
+  directory.beforeMove = () => { publications++; };
+  const retrySave = panel.buttons["save-prompt"]();
+  await retryStarted;
+  const duplicateRetry = panel.buttons["save-prompt"]();
+  releaseWrite();
+  await Promise.all([retrySave, duplicateRetry]);
+  assert.equal(writes, 2);
+  assert.equal(publications, 1);
+  assert.equal(clipboardAccesses, previousClipboardAccesses);
+  await assertRecoveryPanelSaved(panel, fixture);
+}
+
+{
+  const fixture = promptRecoveryFixture();
+  const panel = await openRecoveryForm(fixture);
+  fixture.directory.beforeMove = () => { throw new Error("发布前中断"); };
+  await panel.buttons["save-prompt"]();
+  assertRetainedDraft(panel, "保存失败，请重试");
+  await panel.buttons["cancel-prompt"]();
+  assert.equal(panel.elements["prompt-library-view"].style.display, "flex");
+  assert.deepEqual(panel.rows.map(row => row.id), [...promptPresets, sampleA].map(entry => `prompt-${entry.id}`));
+  await panel.rows[1].click();
+  assert.deepEqual(clipboardWrites.splice(0), [sampleA.body]);
+  panel.buttons["add-prompt"]();
+  assert.equal(panel.elements["prompt-summary"].value, "");
+  assert.equal(panel.elements["prompt-body"].value, "");
+  panel.elements["prompt-summary"].enter(recoverySummary);
+  panel.elements["prompt-body"].enter(sampleB.body);
+  delete fixture.directory.beforeMove;
+  await panel.buttons["save-prompt"]();
+  await assertRecoveryPanelSaved(panel, fixture);
+}
+
+for (const unavailable of ["directory", "target"]) {
+  const fixture = promptRecoveryFixture();
+  const panel = await openRecoveryForm(fixture);
+  const { directory } = fixture;
+  const previousClipboardAccesses = clipboardAccesses;
+  directory.afterMove = file => {
+    (unavailable === "directory" ? directory : file).failRead = true;
+    throw new Error("已发布但没有成功响应");
+  };
+  await panel.buttons["save-prompt"]();
+  assertRetainedDraft(panel, "无法确认保存结果，请重试");
+  const published = directory.entries[1];
+  delete directory.afterMove;
+  await panel.buttons["save-prompt"]();
+  assertRetainedDraft(panel, "无法确认保存结果，请重试");
+  assert.deepEqual(directory.entries, [fixture.original, published]);
+  directory.failRead = false;
+  published.failRead = false;
+  await panel.buttons["save-prompt"]();
+  assert.equal(directory.entries[1], published);
+  assert.equal(clipboardAccesses, previousClipboardAccesses);
+  await assertRecoveryPanelSaved(panel, fixture);
+}
+
+{
+  const fixture = promptRecoveryFixture();
+  const panel = await openRecoveryForm(fixture);
+  fixture.directory.beforeMove = () => {
+    fixture.directory.failRead = true;
+    throw new Error("发布前中断，暂时无法读取目录");
+  };
+  await panel.buttons["save-prompt"]();
+  assertRetainedDraft(panel, "无法确认保存结果，请重试");
+  assert.equal(fixture.directory.entries.length, 2);
+  assert.ok(fixture.directory.entries[1].name.startsWith(".pending-"));
+  fixture.directory.failRead = false;
+  delete fixture.directory.beforeMove;
+  await panel.buttons["save-prompt"]();
+  await assertRecoveryPanelSaved(panel, fixture);
+}
+
+{
+  const fixture = promptRecoveryFixture();
+  const panel = await openRecoveryForm(fixture);
+  fixture.directory.afterMove = file => {
+    file.failRead = true;
+    throw new Error("已发布但没有成功响应");
+  };
+  await panel.buttons["save-prompt"]();
+  assertRetainedDraft(panel, "无法确认保存结果，请重试");
+  await panel.buttons["cancel-prompt"]();
+  assert.deepEqual(panel.rows.map(row => row.id), [...promptPresets, sampleA].map(entry => `prompt-${entry.id}`));
+  assert.equal(panel.elements["prompt-storage-feedback"].textContent, "1 条自定义提示词未加载");
+  await panel.rows[1].click();
+  assert.deepEqual(clipboardWrites.splice(0), [sampleA.body]);
+  fixture.directory.entries[1].failRead = false;
+  await panel.buttons["retry-prompt-load"]();
+  assert.deepEqual(panel.rows.map(row => row.id), [...promptPresets, sampleA, sampleB].map(entry => `prompt-${entry.id}`));
+  panel.buttons["add-prompt"]();
+  panel.elements["prompt-summary"].enter(sampleB.summary);
+  panel.elements["prompt-body"].enter(sampleB.body);
+  await panel.buttons["save-prompt"]();
+  assert.equal(panel.elements["prompt-summary-error"].textContent, "已有同名提示词，请更换摘要");
+  await panel.buttons["cancel-prompt"]();
+  await panel.rows[2].click();
+  assert.deepEqual(clipboardWrites.splice(0), [sampleB.body]);
+  await assertRecovered(fixture);
+}
+
+{
+  const fixture = promptRecoveryFixture();
+  const panel = await openRecoveryForm(fixture);
+  fixture.directory.afterMove = file => {
+    file.failRead = true;
+    throw new Error("已发布但没有成功响应");
+  };
+  await panel.buttons["save-prompt"]();
+  assertRetainedDraft(panel, "无法确认保存结果，请重试");
+  fixture.directory.entries[1].failRead = false;
+  delete fixture.directory.afterMove;
+  panel.elements["prompt-body"].enter("修改后的正文");
+  await panel.buttons["save-prompt"]();
+  assert.equal(panel.elements["prompt-summary-error"].textContent, "已有同名提示词，请更换摘要");
+  assert.equal(panel.elements["prompt-body"].value, "修改后的正文");
+  const sampleC = record(3, "第三套提示词", "修改后的正文");
+  panel.elements["prompt-summary"].enter(sampleC.summary);
+  await panel.buttons["save-prompt"]();
+  flushTimers();
+  assert.deepEqual(panel.rows.map(row => row.id), [...promptPresets, sampleA, sampleB, sampleC].map(entry => `prompt-${entry.id}`));
+  assert.equal(panel.focusedId, "prompt-custom-3");
+  assert.deepEqual(await fixture.store.load(), { entries: [sampleA, sampleB, sampleC], skippedCount: 0 });
+  await panel.rows[2].click();
+  await panel.rows[3].click();
+  assert.deepEqual(clipboardWrites.splice(0), [sampleB.body, sampleC.body]);
+}
 
 const { buttons, elements, rows, showPanel } = loadPanel(promptPresets, navigatorWithClipboard);
 const { status, feedback } = elements;
@@ -1125,10 +1489,20 @@ const adjustedFrame = { left: 0, top: 0, right: 1100, bottom: 825 };
 original.selection.bounds = adjustedFrame;
 const folderPicksBeforeCopy = folderPicks;
 const hostReadsBeforeCopy = [historySuspensions, channelLoads];
-openPromptLibrary();
+await openPromptLibrary();
 await rows[0].click();
 assert.equal(elements["prompt-feedback"].textContent, "已复制提示词");
 assert.deepEqual(clipboardWrites.splice(0), [expectedPromptBody]);
+buttons["add-prompt"]();
+elements["prompt-summary"].enter(sampleA.summary);
+elements["prompt-body"].enter(sampleA.body);
+await buttons["save-prompt"]();
+assert.equal(elements["prompt-saved-feedback"].textContent, "已保存提示词");
+assert.deepEqual(rows.map(row => row.textContent), [promptPresets[0].summary, sampleA.summary]);
+assert.deepEqual(clipboardWrites, []);
+await rows[1].click();
+assert.equal(elements["prompt-feedback"].textContent, "已复制提示词");
+assert.deepEqual(clipboardWrites.splice(0), [sampleA.body]);
 closePromptLibrary();
 assert.equal(app.activeDocument, original);
 assert.equal(original.selection.bounds, adjustedFrame);
@@ -1168,5 +1542,6 @@ assert.equal(folderChoices.length, 0);
 console.log("通过：提示词库导航、纯文本复制、条目绑定、失败重试及连续点击（模拟宿主）");
 console.log("通过：自定义提示词按序保存与读回、正式文件冲突保护、异常记录隔离及分组重绘（模拟宿主）");
 console.log("通过：新增表单、校验、取消、保存后定位、逐项复制与重载读取（模拟宿主）");
-console.log("通过：调整取景后复制提示词，返回并沿用原通道、选区、组号和目录导出（模拟宿主）");
+console.log("通过：C6、C7 写入与发布异常恢复、原目标核对、重复提交保护、异常读取重试及重绘后的单次复制（模拟宿主）");
+console.log("通过：C9 调整取景后新增并复制提示词，返回并沿用原通道、选区、组号和目录导出（模拟宿主）");
 console.log("通过：面板接线、取景校验与修正、通知刷新、多组导出、同名保护、失败回滚及重试（模拟宿主）");

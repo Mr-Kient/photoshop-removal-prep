@@ -31,6 +31,8 @@ function assertValidDraft(summary, body, entries) {
 
 function createCustomPromptStore(storage, presets) {
   const { localFileSystem, formats } = storage;
+  let pendingPublication;
+  let appendTask = Promise.resolve();
 
   async function getDirectory(create = false) {
     const root = await localFileSystem.getDataFolder();
@@ -90,11 +92,59 @@ function createCustomPromptStore(storage, presets) {
     return b && a.schemaVersion === b.schemaVersion && a.id === b.id && a.summary === b.summary && a.body === b.body;
   }
 
-  async function append(summary, body) {
+  async function cleanTemporary(directory, temporaryName) {
+    try {
+      // 只清理原待提交文件名；改名后的正式记录绝不能删除。
+      const leftover = (await directory.getEntries()).find(file => file.name === temporaryName);
+      if (leftover?.isFile) await leftover.delete();
+    } catch {
+      // 加载时会忽略待提交文件，保留它以便排查失败。
+    }
+  }
+
+  function publicationUnconfirmed() {
+    const error = new Error("无法确认保存结果，请重试");
+    error.publicationUnconfirmed = true;
+    return error;
+  }
+
+  async function resolvePublication(directory) {
+    const { record, name, temporaryName } = pendingPublication;
+    let target;
+    let published;
+    try {
+      target = directory && (await directory.getEntries()).find(file => file.name.toLowerCase() === name);
+      if (target?.isFile) {
+        const content = await target.read({ format: formats.utf8 });
+        try { published = JSON.parse(content); } catch { /* 已占用的损坏记录仍然保留。 */ }
+      }
+    } catch {
+      // 无法确定改名是否完成，保留原目标和待提交文件供下一次核对。
+      throw publicationUnconfirmed();
+    }
+    pendingPublication = undefined;
+    if (directory) await cleanTemporary(directory, temporaryName);
+    return { occupied: Boolean(target), published: sameRecord(record, published) ? record : undefined };
+  }
+
+  async function appendRecord(summary, body) {
     assertValidDraft(summary, body);
     summary = summary.trim();
 
-    let directory = await getDirectory();
+    let directory;
+    try {
+      directory = await getDirectory();
+    } catch (error) {
+      if (pendingPublication) throw publicationUnconfirmed();
+      throw error;
+    }
+    if (pendingPublication) {
+      const { published } = await resolvePublication(directory);
+      if (published) {
+        if (published.summary === summary && published.body === body) return published;
+        assertValidDraft(summary, body, [published]);
+      }
+    }
     while (true) {
       const { entries, maxSequence } = await scan(directory);
       assertValidDraft(summary, body, [...presets, ...entries]);
@@ -108,42 +158,34 @@ function createCustomPromptStore(storage, presets) {
       const name = `${sequence}.json`;
       const temporaryName = `.pending-${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
       const temporary = await directory.createFile(temporaryName, { overwrite: false });
-      let canClean = true;
       try {
         await temporary.write(JSON.stringify(record), { format: formats.utf8 });
         if (!sameRecord(record, await readRecord(temporary, record.id))) {
           throw new Error("提示词写入校验失败");
         }
-        canClean = false;
-        try {
-          await temporary.moveTo(directory, { newName: name, overwrite: false });
-          return record;
-        } catch (error) {
-          // 改名可能已完成，也可能是另一个记录先占用了该序号。
-          const target = (await directory.getEntries()).find(file => file.name.toLowerCase() === name);
-          if (!target) {
-            canClean = true;
-            throw error;
-          }
-          const content = target.isFile ? await target.read({ format: formats.utf8 }) : null;
-          canClean = true;
-          let published;
-          try { published = JSON.parse(content); } catch { /* 已占用的损坏记录仍然保留。 */ }
-          if (sameRecord(record, published)) return record;
-          // 重新扫描后分配序号，并重新检查摘要是否重复。
-        }
-      } finally {
-        if (canClean) {
-          // 只清理原待提交文件名；改名后的正式记录绝不能删除。
-          try {
-            const leftover = (await directory.getEntries()).find(file => file.name === temporaryName);
-            if (leftover?.isFile) await leftover.delete();
-          } catch {
-            // 加载时会忽略待提交文件，保留它以便排查失败。
-          }
-        }
+      } catch (error) {
+        await cleanTemporary(directory, temporaryName);
+        throw error;
+      }
+      pendingPublication = { record, name, temporaryName };
+      try {
+        await temporary.moveTo(directory, { newName: name, overwrite: false });
+        pendingPublication = undefined;
+        return record;
+      } catch (error) {
+        const { occupied, published } = await resolvePublication(directory);
+        if (published) return published;
+        if (!occupied) throw error;
+        // 重新扫描后分配序号，并重新检查摘要是否重复。
       }
     }
+  }
+
+  function append(summary, body) {
+    const task = appendTask.then(() => appendRecord(summary, body));
+    // 每次只处理一个发布目标，前一次失败后仍允许重试。
+    appendTask = task.catch(() => {});
+    return task;
   }
 
   return { load, append };

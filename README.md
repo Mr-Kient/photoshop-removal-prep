@@ -8,6 +8,8 @@
 
 0.2.0 候选版已加入提示词库。点击内置摘要复制完整提示词，为同组的 `source_n.png`（Image 1）和 `reference_n.png`（Image 2）提供生成指令。[候选安装包](releases/v0.2.0/photoshop-removal-prep-0.2.0.ccx) · [验收记录](docs/prompt-library/development-plan.md#020-候选版验收记录)
 
+0.3.0 候选版支持在提示词库中新增并本机保存多套自定义提示词。已在 Photoshop 27.8.0 上通过独立安装版升级、新增、重启、复制和摄影素材导出回归。[0.3.0 候选安装包](releases/v0.3.0/photoshop-removal-prep-0.3.0.ccx) · [自定义提示词验收记录](docs/custom-prompts/development-plan.md#阶段四--回归素材工作流并验证安装版)
+
 1. 在 Photoshop 选好整组目标，点击“建立一组”。首次为当前文档选择素材目录，面板将选区保存为 `AI_MASKn`，并在画布上给出建议矩形。
 2. 用“选择 → 变换选区”平移或沿轴缩放，按回车提交。也可用矩形选框工具选择“新选区”，将羽化设为 0 像素，从框外起笔重画。点击“校验取景框”查看边界、宽高和覆盖情况。
 3. 点击“按当前矩形导出”生成同尺寸的 `source_n.png` 和 `reference_n.png`。两张图均为 8 位 sRGB，参考图按已保存的目标叠加 35% 纯红色。Photoshop 会保留显示干净画面的裁剪副本，可通过“图像 → 图像大小”查看尺寸。

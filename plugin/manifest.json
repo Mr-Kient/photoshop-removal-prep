@@ -2,7 +2,7 @@
   "manifestVersion": 5,
   "id": "com.kient.photoshop.removalprep",
   "name": "局部去除素材",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "main": "index.html",
   "icons": [
     { "width": 48, "height": 48, "path": "icons/plugin.png", "scale": [1, 2] }
